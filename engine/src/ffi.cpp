@@ -247,6 +247,12 @@ struct nl_scanner {
     std::atomic<bool>               running{false};
     std::chrono::steady_clock::time_point scan_started{};
     std::chrono::steady_clock::time_point scan_finished{};
+    // Engine summary of the last finished scan (range, adapter, preset,
+    // start time, RDP / SMB / web counts, device tally, cancelled flag).
+    // The HTML export used to rebuild only 4 counters, so the report header
+    // was blank and the RDP / SMB / Web cards always read 0.
+    ScanSummary                     lastSummary;
+    bool                            haveSummary = false;
 
     // Must be LAST. ~NetworkScanner cancels + joins workers; while it
     // does so, the workers still need `mu` / `results` / atomics above
@@ -309,6 +315,7 @@ extern "C" int nl_scanner_start(nl_scanner_t* s, const char* range,
     // wantPrinterSupplies defaults to true; the field flips to "false"
     // only when the caller explicitly sets want_printer_supplies = 0.
     sop.wantPrinterSupplies = opts ? (opts->want_printer_supplies != 0) : true;
+    sop.smbUseLogon      = opts ? (opts->smb_use_logon_credentials != 0) : false;
     sop.fingerprintTimeoutMs = (opts && opts->fingerprint_timeout_ms > 0)
                               ? opts->fingerprint_timeout_ms
                               : kDefaultFingerprintTimeoutMs;
@@ -328,6 +335,7 @@ extern "C" int nl_scanner_start(nl_scanner_t* s, const char* range,
         std::lock_guard<std::mutex> lk(s->mu);
         s->results.clear();
         s->ipIndex.clear();
+        s->haveSummary = false;
     }
     s->done.store(0);
     s->total.store(static_cast<int>(parsed.addresses.size()));
@@ -367,15 +375,27 @@ extern "C" int nl_scanner_start(nl_scanner_t* s, const char* range,
             s->total.store(total);
         },
         // onFinished — flush summary, clear running flag.
-        [s](bool /*cancelled*/, const ScanSummary& /*sum*/,
+        [s](bool cancelled, const ScanSummary& sum,
             const std::vector<ScanResult>& finalResults) {
+            // `running` must clear even if a copy below throws (bad_alloc on
+            // a huge scan) -- otherwise every later start returns -2.
+            struct ClearRunning {
+                std::atomic<bool>& f;
+                ~ClearRunning() { f.store(false); }
+            } clearRunning{ s->running };
             std::lock_guard<std::mutex> lk(s->mu);
-            // Replace the live results with the final summary list so the
-            // ordering matches the canonical scan output.
-            s->results = finalResults;
-            s->ipIndex.clear();   // upsert map not needed once results are final
             s->scan_finished = std::chrono::steady_clock::now();
-            s->running.store(false);
+            try {
+                s->lastSummary = sum;
+                s->lastSummary.wasCancelled = sum.wasCancelled || cancelled;
+                s->haveSummary = true;
+                // Replace the live results with the final summary list so
+                // the ordering matches the canonical scan output.
+                s->results = finalResults;
+                s->ipIndex.clear();   // upsert map not needed once results are final
+            } catch (...) {
+                // Keep the live (unsorted) results; the ipIndex stays valid.
+            }
         });
     } catch (...) {
         // Engine refused/aborted the start (e.g. OS thread-creation failure).
@@ -453,6 +473,7 @@ extern "C" void nl_scanner_clear_results(nl_scanner_t* s) {
     std::lock_guard<std::mutex> lk(s->mu);
     s->results.clear();
     s->ipIndex.clear();
+    s->haveSummary = false;
     s->done.store(0);
     s->total.store(0);
     s->scan_started  = {};
@@ -479,6 +500,12 @@ extern "C" int nl_scanner_export_html(nl_scanner_t* s, const char* path) {
     {
         std::lock_guard<std::mutex> lk(s->mu);
         snapshot = s->results;
+        if (s->haveSummary && !s->running.load()) {
+            summary = s->lastSummary;
+            return ReportExporter::exportHtml(utf8ToW(path), snapshot, summary) ? 0 : -2;
+        }
+        // Mid-scan export: a partial snapshot, labelled as such.
+        summary.wasCancelled  = s->running.load();
         summary.totalScanned  = static_cast<int>(snapshot.size());
         for (const auto& r : snapshot) {
             if (r.isOnline) ++summary.onlineCount;

@@ -156,6 +156,7 @@ struct AppSettings {
     bool          skipClockDrift = false;
     bool          skipUdpDiscovery = false;   // UDP probes (NBNS/NTP/SSDP/mDNS/SQL Browser/DNS/LLMNR/IPMI)
     bool          skipPrinterSnmp  = false;   // SNMP Printer-MIB probe on printer-like hosts
+    bool          smbUseLogon      = false;   // SMB RPC probes with the user's Windows logon (opt-in)
     int32_t       fingerprintTimeoutMs = 600;
     std::wstring  portsCsv;     // empty = engine default
     std::wstring  gatewayIp;

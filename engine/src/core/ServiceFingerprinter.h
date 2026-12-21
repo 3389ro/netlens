@@ -57,8 +57,10 @@ public:
     /// NTP server. `NetRemoteTOD` has no timeout parameter, so the call is run
     /// on a worker thread and abandoned if it overruns `timeoutMs`. Callers
     /// should only invoke this when TCP 445 is open on the host.
+    /// `useLogon` = run as the logged-on user (opt-in); default ANONYMOUS.
     static ClockDriftInfo queryWindowsTimeOfDay(const std::wstring& ip,
-                                                int timeoutMs);
+                                                int timeoutMs,
+                                                bool useLogon = false);
 
     /// Result of queryWindowsServerInfo: the "windows" service fingerprint plus
     /// the host's SMB/NetBIOS computer name. The name doubles as a hostname
@@ -75,7 +77,8 @@ public:
     /// queryWindowsTimeOfDay. Runs on an abandonable worker thread. Callers
     /// should only invoke this when TCP 445 is open on the host.
     static WindowsServerInfo queryWindowsServerInfo(const std::wstring& ip,
-                                                    int timeoutMs);
+                                                    int timeoutMs,
+                                                    bool useLogon = false);
 
     /// v1.4.5 — Enumerate the SMB shares a host exposes, via the anonymous
     /// `NetShareEnum` RPC (the same call `net view \\host` makes). Read-only
@@ -89,7 +92,8 @@ public:
     /// thread (NetShareEnum has no timeout), so a stuck RPC never stalls the
     /// scan. Caller should only invoke when TCP 445 is open.
     static std::vector<std::wstring> queryShares(const std::wstring& ip,
-                                                 int timeoutMs);
+                                                 int timeoutMs,
+                                                 bool useLogon = false);
 
     /// Raw SMB protocol-level dialect probe over TCP 445. Walks the
     /// whole SMB family (SMB1 LANMAN dialects through SMB 3.1.1) and
@@ -112,8 +116,13 @@ public:
     /// etc.). The detail string carries the dialect name + a coarse
     /// Windows-version hint as supplementary info, NOT as the primary
     /// payload. Callers should only invoke this when TCP 445 is open.
+    /// `silent` (optional) is set when 445 accepted the connection but sent
+    /// nothing back within the timeout -- the caller can then skip the
+    /// NetServerGetInfo / NetShareEnum / NetRemoteTOD RPCs, which would each
+    /// wait out the same silence.
     static ServiceFingerprint queryWindowsSmbDialect(const std::wstring& ip,
-                                                     int timeoutMs);
+                                                     int timeoutMs,
+                                                     bool* silent = nullptr);
 
     /// v1.4.1 — Zebra label/barcode printers rarely populate the standard
     /// Printer-MIB (prtMarkerSupplies / prtMarkerLifeCount), but every modern

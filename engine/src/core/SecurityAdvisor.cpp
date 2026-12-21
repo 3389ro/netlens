@@ -120,9 +120,19 @@ void add(std::vector<Finding>& out, int rank, const wchar_t* sev,
          const wchar_t* id, std::wstring title, const wchar_t* url) {
     // Dedup by id — a host can match two rules pointing at the same CVE
     // (e.g. SMB1 protocol + an SMB1-only specific banner). Keep the
-    // higher severity / first hit.
-    for (const auto& f : out) {
-        if (f.id == id) return;
+    // higher severity (lower rank), with that rule's wording. (Up to
+    // 1.5.14 the FIRST hit won, so a detection-only HIGH could hide a
+    // later version-confirmed CRITICAL for the same id.)
+    for (auto& f : out) {
+        if (f.id == id) {
+            if (rank < f.rank) {
+                f.rank     = rank;
+                f.severity = sev;
+                f.title    = std::move(title);
+                if (url) f.url = url;
+            }
+            return;
+        }
     }
     out.push_back({ rank, sev, id, std::move(title), url ? url : L"" });
 }
@@ -146,6 +156,7 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
     // by host-level rules at the end (e.g. BlueKeep needs Win NT 6.1 +
     // open RDP, SMBGhost needs Win NT 10 + open 445).
     int sawWinMajor = 0, sawWinMinor = 0;
+    bool sawTomcat = false;
 
     for (const auto& f : host.fingerprints) {
         const auto& svc  = f.service;
@@ -190,9 +201,11 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
         // attackers read /flash/rw/store/user.dat which contains all
         // user credentials. Affected: RouterOS < 6.42.1, plus a long
         // tail of 6.43.x betas. The 7.x line is unaffected.
+        // The version must come from a MikroTik / RouterOS fingerprint:
+        // gating on host.vendor read the SMB ("2.0.2") or SSH version of
+        // the same host as a RouterOS version and raised a false CRITICAL.
         if (icontains(prod, L"MikroTik")
-         || icontains(prod, L"RouterOS")
-         || icontains(host.vendor, L"MikroTik"))
+         || icontains(prod, L"RouterOS"))
         {
             if (!ver.empty() && versionLessThan(ver, 6, 42, 1)
                 && ver[0] != L'7') {
@@ -228,11 +241,24 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
         // CVE-2024-6387 -- pre-auth RCE in portable OpenSSH 8.5p1
         // through 9.7p1 (race in SIGALRM handler). Fixed in 9.8p1.
         if (icontains(prod, L"OpenSSH")) {
+            // Distro builds backport the fix but keep the upstream version
+            // in the banner (Debian "9.2p1 Debian-2+deb12u3", Ubuntu
+            // "8.9p1 Ubuntu-3ubuntu0.10"), so a distro suffix is only a
+            // "verify" -- not a confirmed critical.
+            const bool distroBuild = icontains(det, L"Debian") || icontains(det, L"Ubuntu")
+                                  || icontains(det, L"Raspbian") || icontains(det, L"FreeBSD");
             if (versionInRange(ver, 8, 5, 0, 9, 8, 0)) {
-                add(out, kCrit, L"critical",
-                    L"CVE-2024-6387",
-                    L"OpenSSH 8.5p1-9.7p1 'regreSSHion' -- pre-auth RCE via SIGALRM race",
-                    L"https://nvd.nist.gov/vuln/detail/CVE-2024-6387");
+                if (distroBuild) {
+                    add(out, kMed, L"medium",
+                        L"CVE-2024-6387",
+                        L"OpenSSH 8.5p1-9.7p1 banner on a distro build -- regreSSHion candidate; verify the distro security update is installed",
+                        L"https://nvd.nist.gov/vuln/detail/CVE-2024-6387");
+                } else {
+                    add(out, kCrit, L"critical",
+                        L"CVE-2024-6387",
+                        L"OpenSSH 8.5p1-9.7p1 'regreSSHion' -- pre-auth RCE via SIGALRM race",
+                        L"https://nvd.nist.gov/vuln/detail/CVE-2024-6387");
+                }
             }
             // v1.3.10 — CVE-2023-38408 (OpenSSH < 9.3p2): ssh-agent
             // PKCS#11 forwarding RCE. Exploitation needs agent forwarding
@@ -398,11 +424,14 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
         // but if banner / port pattern matches we can flag.
         if (icontains(prod, L"Tomcat") || icontains(det, L"Tomcat")) {
             // Flag regardless of version — operators commonly missed
-            // the patch line (Tomcat 9.0.31, 8.5.51, 7.0.100). The
-            // host-level rule below also looks for raw AJP on 8009.
-            add(out, kCrit, L"critical",
+            // the patch line (Tomcat 9.0.31, 8.5.51, 7.0.100). GhostCat
+            // needs the AJP connector, so a Tomcat banner alone is HIGH
+            // "verify"; the host-level rule below escalates to CRITICAL
+            // when AJP (8009) is actually seen open.
+            sawTomcat = true;
+            add(out, kHigh, L"high",
                 L"CVE-2020-1938",
-                L"Apache Tomcat -- GhostCat AJP file inclusion / RCE; verify patch and disable AJP if unused",
+                L"Apache Tomcat detected -- GhostCat (AJP file inclusion / RCE); verify patch and that AJP is disabled",
                 L"https://nvd.nist.gov/vuln/detail/CVE-2020-1938");
         }
 
@@ -468,9 +497,14 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
         //                    enabling session hijack. CVSS 7.5 but
         //                    catastrophic in practice (used by ransomware
         //                    operators in 2023-2024).
-        if (icontains(prod, L"NetScaler") || icontains(prod, L"Citrix")
-         || icontains(det, L"NetScaler") || icontains(f.title, L"Citrix")
-         || icontains(f.title, L"NetScaler")) {
+        // Strong signal = the product names NetScaler. A bare "Citrix"
+        // title is just as often StoreFront / Director / Workspace, which
+        // these CVEs don't affect -- that is a HIGH "verify", not critical.
+        const bool netscaler = icontains(prod, L"NetScaler") || icontains(det, L"NetScaler")
+                            || icontains(f.title, L"NetScaler");
+        const bool citrixOnly = !netscaler
+                             && (icontains(prod, L"Citrix") || icontains(f.title, L"Citrix"));
+        if (netscaler) {
             add(out, kCrit, L"critical",
                 L"CVE-2023-3519",
                 L"Citrix NetScaler ADC/Gateway -- pre-auth RCE (CVSS 9.8)",
@@ -479,6 +513,11 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
                 L"CVE-2023-4966",
                 L"Citrix Bleed -- NetScaler session token disclosure; session hijack / credential takeover",
                 L"https://nvd.nist.gov/vuln/detail/CVE-2023-4966");
+        } else if (citrixOnly) {
+            add(out, kHigh, L"high",
+                L"CVE-2023-3519",
+                L"Citrix web UI detected -- if this is a NetScaler ADC/Gateway, verify patch for CVE-2023-3519 / CVE-2023-4966 (Citrix Bleed)",
+                L"https://nvd.nist.gov/vuln/detail/CVE-2023-3519");
         }
 
         // ---- Cisco IOS XE Web UI ----------------------------------------
@@ -486,11 +525,20 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
         // CVE-2023-20198 -- Cisco IOS XE Web UI privilege escalation to
         // administrator. CVSS 10.0. Tens of thousands of devices
         // compromised in October 2023.
-        if (icontains(prod, L"Cisco IOS XE") || icontains(det, L"Cisco IOS XE")
-         || icontains(f.title, L"Cisco") || icontains(prod, L"IOS XE")) {
+        // Only an explicit IOS XE signal is critical. Any other "Cisco"
+        // page (IP phones, SMB switches, CUCM, ISE, WLC) used to raise the
+        // same CRITICAL -- now a MEDIUM "verify if this is IOS XE".
+        const bool iosXe = icontains(prod, L"IOS XE") || icontains(det, L"IOS XE")
+                        || icontains(f.title, L"IOS XE") || icontains(f.title, L"IOS-XE");
+        if (iosXe) {
             add(out, kCrit, L"critical",
                 L"CVE-2023-20198",
                 L"Cisco IOS XE Web UI -- privilege escalation to admin (CVSS 10.0; active mass-exploitation)",
+                L"https://nvd.nist.gov/vuln/detail/CVE-2023-20198");
+        } else if (icontains(f.title, L"Cisco")) {
+            add(out, kMed, L"medium",
+                L"CVE-2023-20198",
+                L"Cisco web UI detected -- if this device runs IOS XE, verify the CVE-2023-20198 fix or disable the HTTP server",
                 L"https://nvd.nist.gov/vuln/detail/CVE-2023-20198");
         }
 
@@ -606,7 +654,10 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
             // Heuristic — affects DSM 7.x media server. Surface as
             // high-severity (configuration-dependent) rather than the
             // critical-by-default we use for fully-confirmed RCEs.
-            if (versionInRange(ver, 7, 0, 0, 8, 0, 0)
+            // The numeric version only counts when it IS the DSM version
+            // (a vendor-gated match used to read e.g. the OpenSSH 7.4
+            // banner of a DSM 6.x box as "DSM 7.x").
+            if ((icontains(prod, L"DSM") && versionInRange(ver, 7, 0, 0, 8, 0, 0))
              || icontains(det, L"DSM 7")
              || icontains(f.title, L"DSM 7")) {
                 add(out, kHigh, L"high",
@@ -813,9 +864,12 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
              && f.version == L"3.1.1") { sawSmb311 = true; break; }
         }
         if (sawSmb311) {
-            add(out, kHigh, L"high",
+            // Major version 10 covers every Windows 10 / 11 / Server 2016+
+            // build; only unpatched 1903/1909 are affected. Without a build
+            // number this is a MEDIUM "verify", not a HIGH on every host.
+            add(out, kMed, L"medium",
                 L"CVE-2020-0796",
-                L"SMBGhost -- Win 10 1903/1909 SMB 3.1.1 compression RCE; check OS build is post-patch",
+                L"SMB 3.1.1 on Windows 10-family -- SMBGhost affects only unpatched 1903/1909; verify the OS build",
                 L"https://nvd.nist.gov/vuln/detail/CVE-2020-0796");
         }
     }
@@ -825,10 +879,17 @@ void applyRules(const ScanResult& host, std::vector<Finding>& out) {
     // itself as GhostCat (CVE-2020-1938) since most operators don't
     // realise AJP is exposed to anyone who can reach 8009.
     if (ajpOpen) {
-        add(out, kHigh, L"high",
-            L"CVE-2020-1938",
-            L"Apache Tomcat AJP on port 8009 -- GhostCat file inclusion / RCE; disable AJP or bind to localhost",
-            L"https://nvd.nist.gov/vuln/detail/CVE-2020-1938");
+        if (sawTomcat) {
+            add(out, kCrit, L"critical",
+                L"CVE-2020-1938",
+                L"Apache Tomcat with AJP open on 8009 -- GhostCat file inclusion / RCE; patch and disable AJP or bind to localhost",
+                L"https://nvd.nist.gov/vuln/detail/CVE-2020-1938");
+        } else {
+            add(out, kHigh, L"high",
+                L"CVE-2020-1938",
+                L"Apache Tomcat AJP on port 8009 -- GhostCat file inclusion / RCE; disable AJP or bind to localhost",
+                L"https://nvd.nist.gov/vuln/detail/CVE-2020-1938");
+        }
     }
 
     // ---- Hikvision IP camera with a web UI exposed (heuristic) ----------

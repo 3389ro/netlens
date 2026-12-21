@@ -295,6 +295,10 @@ int udpQuery(uint32_t hostOrderIp, int port,
 
         int n = ::recv(s, resp, respCap, 0);
         if (n > 0) result = n;
+        // Datagram bigger than the buffer: Winsock fills it and returns
+        // WSAEMSGSIZE -- keep the (truncated) reply instead of dropping it
+        // (SQL Browser with many instances, large mDNS answers).
+        else if (n == SOCKET_ERROR && ::WSAGetLastError() == WSAEMSGSIZE) result = respCap;
     } while (false);
 
     ::closesocket(s);
@@ -552,6 +556,22 @@ ServiceFingerprint fingerprintHttp(uint32_t ipHost, const std::wstring& ipText,
 // non-TLS port can't hang the worker.
 // TODO(v1.3): surface server certificate subject/expiry via
 //             WINHTTP_OPTION_SERVER_CERT_CONTEXT — out of scope for v1.2.
+// Request-level WinHTTP hardening shared by every HTTPS probe here:
+//  - no automatic redirects (WinHTTP follows up to 10 hops to ANY host);
+//  - no automatic NTLM / Negotiate logon with the scanning user's token
+//    (a LAN device answering 401 WWW-Authenticate: NTLM must not get it);
+//  - no cookies; and a bound on the wait for response headers (90 s default).
+void hardenWinHttpRequest(HINTERNET hRequest, int timeoutMs) {
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    ::WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+    DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+    ::WinHttpSetOption(hRequest, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof(autologon));
+    DWORD disable = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
+    ::WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+    DWORD respTo = static_cast<DWORD>(timeoutMs) * 2;
+    ::WinHttpSetOption(hRequest, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &respTo, sizeof(respTo));
+}
+
 ServiceFingerprint fingerprintHttps(const std::wstring& ipText, int port,
                                     int timeoutMs) {
     ServiceFingerprint fp;
@@ -590,6 +610,7 @@ ServiceFingerprint fingerprintHttps(const std::wstring& ipText, int port,
                    | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
     ::WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS,
                        &secFlags, sizeof(secFlags));
+    hardenWinHttpRequest(hRequest, timeoutMs);
 
     bool ok = ::WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) != FALSE
@@ -636,9 +657,14 @@ ServiceFingerprint fingerprintHttps(const std::wstring& ipText, int port,
 
         // Bounded slice of the body for the <title> — one page, the root,
         // never a followed link or guessed path. Stops as soon as </title>
-        // is seen or 8 KB is read.
+        // is seen, 8 KB is read, or the overall deadline passes (the
+        // WinHTTP receive timeout is per read, so a 1-byte drip could
+        // otherwise hold this worker for hours).
         std::string body;
+        const ULONGLONG bodyDeadline = ::GetTickCount64()
+                                     + 2ull * static_cast<ULONGLONG>(timeoutMs);
         for (;;) {
+            if (::GetTickCount64() >= bodyDeadline) break;
             DWORD avail = 0;
             if (!::WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0)
                 break;
@@ -650,7 +676,7 @@ ServiceFingerprint fingerprintHttps(const std::wstring& ipText, int port,
                 break;
             body.append(chunk.data(), read);
             if (body.size() >= 8192 ||
-                body.find("</title>") != std::string::npos)
+                toLowerAscii(body).find("</title>") != std::string::npos)
                 break;
         }
         std::wstring title = extractHtmlTitle(body);
@@ -904,46 +930,45 @@ ServiceFingerprint fingerprintMssql(uint32_t ipHost, int port, int timeoutMs) {
 }
 
 // =============================================================================
-// PostgreSQL — send a minimal v3 StartupMessage and read the server's first
-// reply. We send no password and never continue. Pre-authentication PostgreSQL
-// does not reveal `server_version`, so this confirms "PostgreSQL is here" but
-// the version stays blank — the same situation as a hardened HTTP server.
+// PostgreSQL — v1.5.15: send only an SSLRequest (8 bytes, no role name, no
+// authentication) and read the one-byte answer. Up to 1.5.14 this sent a
+// StartupMessage as user "netlens" -- a real login attempt that shows up in
+// the server log as FATAL auth / "no pg_hba.conf entry" and can trip
+// fail2ban or IDS rules. The SSLRequest is answered pre-auth with 'S' (TLS
+// available) or 'N' (no TLS) -- enough to identify the backend.
 // =============================================================================
 
 ServiceFingerprint fingerprintPostgres(uint32_t ipHost, int port, int timeoutMs) {
     TcpProbe tcp;
     if (!tcp.connect(ipHost, port, timeoutMs)) return {};
 
-    // StartupMessage: Int32 length, Int32 protocol(3.0), "user\0netlens\0\0".
-    static const unsigned char kStartup[] = {
-        0x00, 0x00, 0x00, 0x16,                  // length = 22
-        0x00, 0x03, 0x00, 0x00,                  // protocol version 3.0
-        'u','s','e','r', 0x00,                   // "user"
-        'n','e','t','l','e','n','s', 0x00,       // "netlens" (probe user)
-        0x00                                     // params terminator
+    // SSLRequest: Int32 length (8), Int32 code 80877103 (0x04D2162F).
+    static const unsigned char kSslRequest[8] = {
+        0x00, 0x00, 0x00, 0x08, 0x04, 0xD2, 0x16, 0x2F
     };
-    static_assert(sizeof(kStartup) == 22, "PostgreSQL startup must be 22 bytes");
-    if (!tcp.sendAll(std::string(reinterpret_cast<const char*>(kStartup),
-                                 sizeof(kStartup)), timeoutMs))
+    if (!tcp.sendAll(std::string(reinterpret_cast<const char*>(kSslRequest),
+                                 sizeof(kSslRequest)), timeoutMs))
         return {};
 
-    char buf[256];
+    char buf[64];
     int n = tcp.recvChunk(buf, sizeof(buf), timeoutMs);
     if (n < 1) return {};
 
-    // First byte: 'R' Authentication request, 'E' ErrorResponse, 'N' Notice —
-    // any of these is a PostgreSQL v3 backend answering.
+    // 'S' / 'N' = the SSLRequest answer (exactly one byte); 'E' = an
+    // ErrorResponse from very old (pre-7.2) backends.
     unsigned char type = static_cast<unsigned char>(buf[0]);
-    if (type != 'R' && type != 'E' && type != 'N') return {};
+    if (!((type == 'S' || type == 'N') && n == 1) && type != 'E') return {};
 
     ServiceFingerprint fp;
     fp.port       = port;
     fp.protocol   = L"tcp";
     fp.service    = L"postgresql";
     fp.product    = L"PostgreSQL";
-    fp.source     = L"PostgreSQL handshake";
+    fp.source     = L"PostgreSQL SSLRequest";
     fp.confidence = L"Medium";
-    fp.detail     = L"PostgreSQL backend (version not disclosed pre-auth)";
+    fp.detail     = (type == 'S') ? L"PostgreSQL backend -- TLS available (version not disclosed pre-auth)"
+                  : (type == 'N') ? L"PostgreSQL backend -- no TLS offered (version not disclosed pre-auth)"
+                                  : L"PostgreSQL backend (version not disclosed pre-auth)";
     return fp;
 }
 
@@ -1303,6 +1328,7 @@ std::wstring fetchEsxiVimVersion(const std::wstring& ipText, int timeoutMs) {
                    | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
     ::WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS,
                        &secFlags, sizeof(secFlags));
+    hardenWinHttpRequest(hRequest, timeoutMs);
 
     std::wstring out;
     bool ok = ::WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -1310,7 +1336,10 @@ std::wstring fetchEsxiVimVersion(const std::wstring& ipText, int timeoutMs) {
            && ::WinHttpReceiveResponse(hRequest, nullptr) != FALSE;
     if (ok) {
         std::string body;
+        const ULONGLONG bodyDeadline = ::GetTickCount64()
+                                     + 2ull * static_cast<ULONGLONG>(timeoutMs);
         for (;;) {
+            if (::GetTickCount64() >= bodyDeadline) break;
             DWORD avail = 0;
             if (!::WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0)
                 break;
@@ -1716,10 +1745,36 @@ ClockDriftInfo ServiceFingerprinter::queryNtpClock(const std::wstring& ip,
 namespace {
 std::atomic<int>  g_rpcWorkersInFlight{0};
 constexpr int     kMaxRpcWorkers = 48;
+
+// v1.5.15 — run the Net* RPC calls as ANONYMOUS LOGON. Without this the SMB
+// redirector authenticates as the logged-on user (NTLM for an IP target),
+// so every host with 445 open -- including a rogue box running Responder /
+// ntlmrelayx -- received the scanning admin's NetNTLMv2 response. The
+// probes were always meant to be null-session; this makes it true. If the
+// thread cannot impersonate, the call is skipped (never sent with the
+// user's credentials).
+//
+// The opt-in "use my Windows logon" setting (useLogon) skips the
+// impersonation: for domain admins who accept sending their credentials to
+// the hosts they scan in exchange for exact Windows versions / net time.
+class AnonymousImpersonation {
+public:
+    explicit AnonymousImpersonation(bool useLogon)
+        : useLogon_(useLogon),
+          ok_(useLogon || ::ImpersonateAnonymousToken(::GetCurrentThread()) != FALSE) {}
+    ~AnonymousImpersonation() { if (ok_ && !useLogon_) ::RevertToSelf(); }
+    AnonymousImpersonation(const AnonymousImpersonation&) = delete;
+    AnonymousImpersonation& operator=(const AnonymousImpersonation&) = delete;
+    bool ok() const { return ok_; }
+private:
+    bool useLogon_;
+    bool ok_;
+};
 }  // namespace
 
 ClockDriftInfo ServiceFingerprinter::queryWindowsTimeOfDay(const std::wstring& ip,
-                                                          int timeoutMs)
+                                                          int timeoutMs,
+                                                          bool useLogon)
 {
     ClockDriftInfo info;
     auto ipHostOpt = ip::parseDotted(ip);
@@ -1738,11 +1793,13 @@ ClockDriftInfo ServiceFingerprinter::queryWindowsTimeOfDay(const std::wstring& i
     }
     std::thread worker;
     try {
-    worker = std::thread([state, server]() {
+    worker = std::thread([state, server, useLogon]() {
         struct Rel { ~Rel(){ g_rpcWorkersInFlight.fetch_sub(1, std::memory_order_acq_rel); } } rel;
         int64_t        t1  = unixMsNow();
         LPBYTE         buf = nullptr;
-        NET_API_STATUS rc  = ::NetRemoteTOD(server.c_str(), &buf);
+        AnonymousImpersonation anon(useLogon);
+        NET_API_STATUS rc  = anon.ok() ? ::NetRemoteTOD(server.c_str(), &buf)
+                                       : static_cast<NET_API_STATUS>(ERROR_ACCESS_DENIED);
         int64_t        t4  = unixMsNow();
 
         bool    ok     = false;
@@ -1796,7 +1853,8 @@ ClockDriftInfo ServiceFingerprinter::queryWindowsTimeOfDay(const std::wstring& i
 }
 
 ServiceFingerprinter::WindowsServerInfo
-ServiceFingerprinter::queryWindowsServerInfo(const std::wstring& ip, int timeoutMs)
+ServiceFingerprinter::queryWindowsServerInfo(const std::wstring& ip, int timeoutMs,
+                                             bool useLogon)
 {
     WindowsServerInfo result;      // fingerprint.port stays 0 -> caller drops it
     auto ipHostOpt = ip::parseDotted(ip);
@@ -1814,11 +1872,13 @@ ServiceFingerprinter::queryWindowsServerInfo(const std::wstring& ip, int timeout
     }
     std::thread worker;
     try {
-    worker = std::thread([state, server]() {
+    worker = std::thread([state, server, useLogon]() {
         struct Rel { ~Rel(){ g_rpcWorkersInFlight.fetch_sub(1, std::memory_order_acq_rel); } } rel;
         LPBYTE buf = nullptr;
-        NET_API_STATUS rc = ::NetServerGetInfo(
-            const_cast<LPWSTR>(server.c_str()), 101, &buf);
+        AnonymousImpersonation anon(useLogon);
+        NET_API_STATUS rc = anon.ok()
+            ? ::NetServerGetInfo(const_cast<LPWSTR>(server.c_str()), 101, &buf)
+            : static_cast<NET_API_STATUS>(ERROR_ACCESS_DENIED);
         bool ok = false;
         unsigned major = 0, minor = 0, type = 0;
         std::wstring comment, name;
@@ -1882,7 +1942,8 @@ ServiceFingerprinter::queryWindowsServerInfo(const std::wstring& ip, int timeout
 }
 
 std::vector<std::wstring>
-ServiceFingerprinter::queryShares(const std::wstring& ip, int timeoutMs)
+ServiceFingerprinter::queryShares(const std::wstring& ip, int timeoutMs,
+                                  bool useLogon)
 {
     std::vector<std::wstring> out;
     auto ipHostOpt = ip::parseDotted(ip);
@@ -1898,16 +1959,18 @@ ServiceFingerprinter::queryShares(const std::wstring& ip, int timeoutMs)
     }
     std::thread worker;
     try {
-    worker = std::thread([state, server]() {
+    worker = std::thread([state, server, useLogon]() {
         struct Rel { ~Rel(){ g_rpcWorkersInFlight.fetch_sub(1, std::memory_order_acq_rel); } } rel;
         PSHARE_INFO_1 buf = nullptr;
         DWORD entriesRead = 0, totalEntries = 0, resume = 0;
         // Level 1 = SHARE_INFO_1 (netname + type + remark). Anonymous /
         // null-session enumeration — no credentials supplied.
-        NET_API_STATUS rc = ::NetShareEnum(
-            const_cast<LPWSTR>(server.c_str()), 1,
-            reinterpret_cast<LPBYTE*>(&buf),
-            MAX_PREFERRED_LENGTH, &entriesRead, &totalEntries, &resume);
+        AnonymousImpersonation anon(useLogon);
+        NET_API_STATUS rc = anon.ok()
+            ? ::NetShareEnum(const_cast<LPWSTR>(server.c_str()), 1,
+                             reinterpret_cast<LPBYTE*>(&buf),
+                             MAX_PREFERRED_LENGTH, &entriesRead, &totalEntries, &resume)
+            : static_cast<NET_API_STATUS>(ERROR_ACCESS_DENIED);
 
         std::vector<std::wstring> shares;
         bool ok = false;
@@ -1925,9 +1988,23 @@ ServiceFingerprinter::queryShares(const std::wstring& ip, int timeoutMs)
                 if (s.shi1_type & STYPE_SPECIAL) typeLbl += L" (hidden)";
                 std::wstring name   = s.shi1_netname;
                 std::wstring remark = s.shi1_remark ? s.shi1_remark : L"";
-                // Keep the blob clean: drop tabs/newlines from free text.
-                for (auto& c : remark) if (c == L'\t' || c == L'\r' || c == L'\n') c = L' ';
+                // The share name comes from the remote server and is later
+                // joined into \\ip\name and opened on click. A real share
+                // name can't contain path separators, wildcards or control
+                // chars -- drop anything that does (e.g. "pub\update.lnk",
+                // which would launch a file instead of opening a folder).
+                if (name.empty() || name.size() > 80
+                    || name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos
+                    || std::any_of(name.begin(), name.end(),
+                                   [](wchar_t c) { return c < L' ' || c == 0x7F
+                                                       || (c >= 0x202A && c <= 0x202E)
+                                                       || (c >= 0x2066 && c <= 0x2069); }))
+                    continue;
+                // Keep the blob clean: no control chars in free text.
+                for (auto& c : remark) if (c < L' ') c = L' ';
+                if (remark.size() > 120) remark.resize(120);
                 shares.push_back(name + L"\t" + typeLbl + L"\t" + remark);
+                if (shares.size() >= 64) break;
             }
         }
         if (buf) ::NetApiBufferFree(buf);
@@ -2241,11 +2318,15 @@ constexpr int kSmb1DialectCount = static_cast<int>(
 // returns true. Returns false if the server didn't respond, refused the
 // connection, or specifically indicated SMB1-only (the caller then falls
 // through to the SMB1 negotiate). Caller owns the TcpProbe.
-bool tryRunSmb2Negotiate(uint32_t ipHost, int timeout, ServiceFingerprint& fp) {
+bool tryRunSmb2Negotiate(uint32_t ipHost, int timeout, ServiceFingerprint& fp,
+                         bool* silent) {
+    if (silent) *silent = false;
     TcpProbe tcp;
-    if (!tcp.connect(ipHost, 445, timeout)) return false;
+    if (!tcp.connect(ipHost, 445, timeout)) { if (silent) *silent = true; return false; }
 
-    constexpr int kReq = 180;
+    // 176 = 4 (NetBIOS) + 64 (header) + 36 (body) + 10 (dialects) + 2 pad
+    //     + 46 (preauth context) + 2 pad + 12 (encryption context).
+    constexpr int kReq = 176;
     unsigned char req[kReq] = {0};
     req[0] = 0x00;
     const int smbLen = kReq - 4;
@@ -2277,7 +2358,11 @@ bool tryRunSmb2Negotiate(uint32_t ipHost, int timeout, ServiceFingerprint& fp) {
     putLE16(kCtx1 + 8,  1);       // HashAlgorithmCount
     putLE16(kCtx1 + 10, 32);      // SaltLength
     putLE16(kCtx1 + 12, 0x0001);  // SHA-512
-    int kCtx2 = 168;
+    // Negotiate contexts must start 8-byte aligned relative to the SMB2
+    // header: context 1 ends at header-relative 158, so context 2 starts at
+    // 160 = absolute 164. (It used to sit at 168, which servers parsed as
+    // an empty context -- the encryption capability was never offered.)
+    int kCtx2 = 164;
     putLE16(kCtx2 + 0, 0x0002);   // ENCRYPTION_CAPABILITIES
     putLE16(kCtx2 + 2, 4);
     putLE16(kCtx2 + 8, 1);
@@ -2298,6 +2383,7 @@ bool tryRunSmb2Negotiate(uint32_t ipHost, int timeout, ServiceFingerprint& fp) {
         if (n <= 0) break;
         total += n;
     }
+    if (total == 0 && silent) *silent = true;
     if (total < 4 + 64 + 6) return false;
 
     const unsigned char* rb = reinterpret_cast<const unsigned char*>(rbuf);
@@ -2422,6 +2508,13 @@ bool tryRunSmb1Negotiate(uint32_t ipHost, int timeout, ServiceFingerprint& fp) {
     if (rb[4] == 0xFE) return false;
     if (rb[4] != 0xFF || rb[5] != 'S'
      || rb[6] != 'M'  || rb[7] != 'B') return false;
+    // An error reply (non-zero NT status at 9..12) or one without parameter
+    // words carries no DialectIndex -- don't read ByteCount / data as one.
+    const uint32_t ntStatus = static_cast<uint32_t>(rb[9])
+                            | (static_cast<uint32_t>(rb[10]) << 8)
+                            | (static_cast<uint32_t>(rb[11]) << 16)
+                            | (static_cast<uint32_t>(rb[12]) << 24);
+    if (ntStatus != 0 || rb[36] < 1) return false;
 
     // Selected DialectIndex is the first parameter word AFTER the
     // WordCount byte at offset 4 + 32 = 36. So it lives at offset 37.
@@ -2447,8 +2540,10 @@ bool tryRunSmb1Negotiate(uint32_t ipHost, int timeout, ServiceFingerprint& fp) {
 
 ServiceFingerprint
 ServiceFingerprinter::queryWindowsSmbDialect(const std::wstring& ip,
-                                             int timeoutMs)
+                                             int timeoutMs,
+                                             bool* silent)
 {
+    if (silent) *silent = false;
     ServiceFingerprint fp;
     auto ipHostOpt = ip::parseDotted(ip);
     if (!ipHostOpt) return fp;
@@ -2457,7 +2552,11 @@ ServiceFingerprinter::queryWindowsSmbDialect(const std::wstring& ip,
     // SMB2 first -- the modern protocol covers 99% of live hosts. If the
     // server only does SMB1 (Windows NT, 2000, 2003 / Samba in legacy
     // mode) tryRunSmb2Negotiate returns false and we fall through.
-    if (tryRunSmb2Negotiate(*ipHostOpt, timeout, fp)) return fp;
+    bool smb2Silent = false;
+    if (tryRunSmb2Negotiate(*ipHostOpt, timeout, fp, &smb2Silent)) return fp;
+    // Accepted the connection but never answered: an SMB1 negotiate would
+    // just wait out the same timeout again.
+    if (smb2Silent) { if (silent) *silent = true; return fp; }
 
     // SMB1 fallback. Used for SMB1-only hosts.
     if (tryRunSmb1Negotiate(*ipHostOpt, timeout, fp)) return fp;

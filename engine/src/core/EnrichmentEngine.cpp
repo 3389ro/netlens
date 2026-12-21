@@ -636,7 +636,8 @@ std::wstring EnrichmentEngine::enhancedDeviceLabel(const ScanResult& r) {
             vl.find(L"netgear")  != std::wstring::npos ||
             vl.find(L"tenda")    != std::wstring::npos ||
             vl.find(L"mercusys") != std::wstring::npos ||
-            vl.find(L"asus")     != std::wstring::npos;
+            (vl.find(L"asus")    != std::wstring::npos &&
+             vl.find(L"asustor") == std::wstring::npos);   // Asustor = NAS brand
         bool routerShape =
             openPorts.count(53)   || openPorts.count(1723) ||
             openPorts.count(8291) || openPorts.count(8728) ||
@@ -665,8 +666,20 @@ std::wstring EnrichmentEngine::enhancedDeviceLabel(const ScanResult& r) {
         // RouterOS-API); without one the host falls through to the
         // generic vendor-based "Network device" classification.
         const bool isNetgear = vl.find(L"netgear") != std::wstring::npos;
-        const bool allowWebUiSignal = !isNetgear;
+        // ASUSTek also makes motherboards / laptops (92 OUI prefixes), and
+        // TP-Link / D-Link make PC Wi-Fi adapters: on those vendors any web
+        // page (an IIS default page on a PC) is not a router signal. Only
+        // a router-shaped port counts there.
+        const bool isAsusTek = vl.find(L"asustek") != std::wstring::npos;
+        const bool allowWebUiSignal = !isNetgear && !isAsusTek;
+        // A host the classifier already identified as a computer / NAS is
+        // not re-labelled "<Brand> router" because of its NIC's vendor.
+        const bool hostOs =
+            dl.find(L"windows") != std::wstring::npos ||
+            dl.find(L"linux")   != std::wstring::npos ||
+            dl == L"nas" || dl == L"mac";
         const bool promote = routerVendor
+                          && !hostOs
                           && (routerShape ||
                               (webUiBrandSignal && allowWebUiSignal))
                           && !alreadyRouter;
@@ -678,7 +691,8 @@ std::wstring EnrichmentEngine::enhancedDeviceLabel(const ScanResult& r) {
             else if (vl.find(L"netgear")  != std::wstring::npos) brand = L"Netgear";
             else if (vl.find(L"tenda")    != std::wstring::npos) brand = L"Tenda";
             else if (vl.find(L"mercusys") != std::wstring::npos) brand = L"Mercusys";
-            else if (vl.find(L"asus")     != std::wstring::npos) brand = L"ASUS";
+            else if (vl.find(L"asus")     != std::wstring::npos
+                  && vl.find(L"asustor")  == std::wstring::npos) brand = L"ASUS";
             if (!brand.empty()) return brand + L" router";
         }
         // Netgear-specific fallback. When the host IS Netgear but
@@ -933,14 +947,19 @@ void EnrichmentEngine::finalize(ScanResult& r) {
         // (c) Samsung Smart TV ports — TizenOS-only, set vendor=Samsung
         //     so the Vendor column has a real value even on cross-subnet
         //     scans where ARP didn't reach.
+        //     7676 alone is Samsung-specific; 8001 / 8002 are generic
+        //     HTTP-alt ports (dev servers, monitoring UIs), so they only
+        //     count as a PAIR -- a lone 8001 used to turn any VPN / remote
+        //     host into "Samsung Smart TV".
         if (r.vendor.empty()) {
+            bool p7676 = false, p8001 = false, p8002 = false;
             for (const auto& p : r.ports) {
                 if (!p.isOpen) continue;
-                if (p.port == 7676 || p.port == 8001 || p.port == 8002) {
-                    r.vendor = L"Samsung";
-                    break;
-                }
+                if (p.port == 7676) p7676 = true;
+                if (p.port == 8001) p8001 = true;
+                if (p.port == 8002) p8002 = true;
             }
+            if (p7676 || (p8001 && p8002)) r.vendor = L"Samsung";
         }
     }
 

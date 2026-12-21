@@ -284,6 +284,13 @@ std::wstring parseSsdpResponse(const uint8_t* buf, size_t len) {
     }
     if (server.empty()) return L"detected";
     if (server.size() > 80) server.resize(80);   // grid sanity
+    // Printable ASCII only: this text lands in the TAB / CRLF separated
+    // udp_discovery field (a tab would add columns), and bytes >= 0x80
+    // used to sign-extend into U+FFxx garbage.
+    for (auto& c : server) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 32 || u > 126) c = '?';
+    }
     return std::wstring(server.begin(), server.end());
 }
 
@@ -326,12 +333,15 @@ namedone:
     uint16_t rdlen = (static_cast<uint16_t>(buf[pos]) << 8) | buf[pos + 1];
     pos += 2;
     if (rtype != 0x0010) return L"detected";    // not TXT
-    if (pos + rdlen > len) return L"detected";
+    if (rdlen == 0 || pos >= len || pos + rdlen > len) return L"detected";
     // TXT rdata: <len> <bytes>
     uint8_t txtLen = buf[pos++];
     if (txtLen == 0 || pos + txtLen > len) return L"detected";
     std::string txt(reinterpret_cast<const char*>(buf + pos), txtLen);
-    for (auto& c : txt) if (c < 32 || c > 126) c = '?';
+    for (auto& c : txt) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 32 || u > 126) c = '?';
+    }
     if (txt.size() > 80) txt.resize(80);
     return std::wstring(txt.begin(), txt.end());
 }

@@ -23,8 +23,9 @@ public:
     /// end. Must be thread-safe.
     using OpenPortsCallback = std::function<void(const std::vector<PortStatus>&)>;
 
-    /// Probe ports on the given host. Returns a PortStatus per requested port,
-    /// in the same order. Calls into Winsock; WSAStartup must already be done.
+    /// Probe ports on the given host. Returns the OPEN ports only, in the
+    /// order they appear in `ports`. Calls into Winsock; WSAStartup must
+    /// already be done.
     ///
     /// If `probesDone` is non-null, it is atomically incremented after each
     /// port is fully resolved (open / closed / unreachable). The scanner uses

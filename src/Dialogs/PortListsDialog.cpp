@@ -378,7 +378,7 @@ void CopyCurrentPorts(HWND hwnd) {
         if (void* p = GlobalLock(hMem)) {
             memcpy(p, text.c_str(), bytes);
             GlobalUnlock(hMem);
-            SetClipboardData(CF_UNICODETEXT, hMem);
+            if (!SetClipboardData(CF_UNICODETEXT, hMem)) GlobalFree(hMem);
         } else {
             GlobalFree(hMem);
         }

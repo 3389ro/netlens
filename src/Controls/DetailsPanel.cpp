@@ -144,7 +144,8 @@ void SetClipboardText(HWND owner, const std::wstring& text) {
         if (void* p = GlobalLock(hMem)) {
             memcpy(p, text.c_str(), bytes);
             GlobalUnlock(hMem);
-            SetClipboardData(CF_UNICODETEXT, hMem);
+            // On success the clipboard owns hMem; on failure we still do.
+            if (!SetClipboardData(CF_UNICODETEXT, hMem)) GlobalFree(hMem);
         } else {
             GlobalFree(hMem);
         }
@@ -739,8 +740,10 @@ void PaintPanel(HWND hwnd) {
                     linkHit.rc.left   = titleX;
                     linkHit.rc.right  = titleX + std::min(
                         static_cast<int>(idSz.cx) + dpi::Scale(4), idW);
-                    linkHit.rc.top    = y                + bodyDelta;
-                    linkHit.rc.bottom = y + rowH         + bodyDelta;
+                    // content -> client space is MINUS scrollY (as in
+                    // AddCopyAffordance); "+" put the hit 2 x scrollY low.
+                    linkHit.rc.top    = y                - bodyDelta;
+                    linkHit.rc.bottom = y + rowH         - bodyDelta;
                     if (linkHit.rc.top >= bodyStart && linkHit.rc.bottom <= H) {
                         linkHit.customText = fnd.url;
                         st->copyHits.push_back(std::move(linkHit));
@@ -765,9 +768,9 @@ void PaintPanel(HWND hwnd) {
                     CopyHit copyHit;
                     copyHit.kind = CopyKind::FindingUrl;
                     copyHit.rc.left   = rcBtn.left;
-                    copyHit.rc.top    = rcBtn.top    + bodyDelta;
+                    copyHit.rc.top    = rcBtn.top    - bodyDelta;
                     copyHit.rc.right  = rcBtn.right;
-                    copyHit.rc.bottom = rcBtn.bottom + bodyDelta;
+                    copyHit.rc.bottom = rcBtn.bottom - bodyDelta;
                     if (copyHit.rc.top >= bodyStart && copyHit.rc.bottom <= H) {
                         copyHit.customText = fnd.url;
                         st->copyHits.push_back(std::move(copyHit));
@@ -1156,9 +1159,9 @@ void PaintPanel(HWND hwnd) {
                                           static_cast<int>(name.size()), &nsz);
                     CopyHit openHit;
                     openHit.kind = CopyKind::SmbShareOpen;
-                    openHit.rc = { colX0, y + bodyDelta,
+                    openHit.rc = { colX0, y - bodyDelta,
                                    colX0 + std::min(static_cast<int>(nsz.cx) + dpi::Scale(4), colNameW),
-                                   y + rowH + bodyDelta };
+                                   y + rowH - bodyDelta };
                     if (openHit.rc.top >= bodyStart && openHit.rc.bottom <= H) {
                         openHit.customText = unc;
                         st->copyHits.push_back(std::move(openHit));
@@ -1185,7 +1188,7 @@ void PaintPanel(HWND hwnd) {
                     SelectObject(memDc, cf);
                     CopyHit copyHit;
                     copyHit.kind = CopyKind::SmbShareCopy;
-                    copyHit.rc = { gx, y + bodyDelta, gx + gW, y + rowH + bodyDelta };
+                    copyHit.rc = { gx, y - bodyDelta, gx + gW, y + rowH - bodyDelta };
                     if (copyHit.rc.top >= bodyStart && copyHit.rc.bottom <= H) {
                         copyHit.customText = unc;
                         st->copyHits.push_back(std::move(copyHit));
@@ -1552,7 +1555,8 @@ void LayoutButtons(HWND hwnd) {
 
 void OnCommand(HWND hwnd, int id) {
     State* st = Get(hwnd);
-    if (!st || st->hostIndex < 0) return;
+    if (!st || st->hostIndex < 0
+        || st->hostIndex >= static_cast<int>(App::Instance().Hosts().size())) return;
     const HostRow& h = App::Instance().Hosts()[st->hostIndex];
     const std::wstring& ip = h.ip;
 
@@ -1978,9 +1982,24 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         // Open: a CVE reference URL in the browser, or an SMB
                         // share UNC ("\\ip\share") in Explorer. ShellExecuteW
                         // is async — never blocks the UI thread.
-                        if (!a.customText.empty()) {
-                            ShellExecuteW(hwnd, L"open",
-                                          a.customText.c_str(),
+                        //
+                        // v1.5.15: shares open with the "explore" verb (a
+                        // folder view -- a file path is refused instead of
+                        // launched) and only for a plain \\ip\share UNC;
+                        // finding links only for https:// URLs. Share names
+                        // come from the remote server.
+                        const std::wstring& t = a.customText;
+                        if (a.kind == CopyKind::SmbShareOpen) {
+                            const size_t sep = t.size() > 2 ? t.find(L'\\', 2) : std::wstring::npos;
+                            const bool plainUnc = t.rfind(L"\\\\", 0) == 0
+                                && sep != std::wstring::npos
+                                && sep + 1 < t.size()
+                                && t.find_first_of(L"\\/:*?\"<>|", sep + 1) == std::wstring::npos;
+                            if (plainUnc)
+                                ShellExecuteW(hwnd, L"explore", t.c_str(),
+                                              nullptr, nullptr, SW_SHOWNORMAL);
+                        } else if (t.rfind(L"https://", 0) == 0) {
+                            ShellExecuteW(hwnd, L"open", t.c_str(),
                                           nullptr, nullptr, SW_SHOWNORMAL);
                         }
                     } else if (a.kind == CopyKind::FindingUrl

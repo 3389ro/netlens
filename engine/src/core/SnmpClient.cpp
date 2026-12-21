@@ -269,9 +269,15 @@ bool decVarbind(const uint8_t*& p, const uint8_t* end, Value& out) {
         case TAG_OCTETSTRING:
             out.type = ValueType::OctetString;
             out.asText.assign(reinterpret_cast<const char*>(valData), valLen);
-            // Sanitize non-printables for safe display.
+            // Sanitize non-printables for safe display. Compare as unsigned:
+            // plain `char` is signed on MSVC, so every UTF-8 byte (>= 0x80)
+            // used to test `< 0x20` and got replaced with '?'. Tabs become
+            // spaces -- several consumers pack these strings into TAB/CRLF
+            // separated fields.
             for (auto& c : out.asText) {
-                if ((c < 0x20 || c == 0x7F) && c != '\r' && c != '\n' && c != '\t') c = '?';
+                const unsigned char u = static_cast<unsigned char>(c);
+                if (u == '\t') c = ' ';
+                else if ((u < 0x20 || u == 0x7F) && u != '\r' && u != '\n') c = '?';
             }
             break;
         case TAG_OID:
@@ -333,41 +339,58 @@ std::vector<uint8_t> buildRequest(uint8_t pduTag,
     return pkt;
 }
 
+// True when `len` bytes starting at `p` stay inside [p, end). Subtraction
+// form: device-supplied BER lengths reach ~4 GB, so `p + len` is not safe.
+inline bool fits(const uint8_t* p, const uint8_t* end, size_t len) {
+    return p <= end && len <= static_cast<size_t>(end - p);
+}
+
 // Parse an SNMPv2c response. Returns the varbinds; status = Ok if at least
-// one varbind decoded, BadResponse otherwise.
-Result parseResponse(const uint8_t* p, size_t n) {
+// one varbind decoded, BadResponse otherwise. `*reqIdOut` receives the
+// response's request-id so the caller can drop stray / stale datagrams.
+Result parseResponse(const uint8_t* p, size_t n, int64_t* reqIdOut) {
     Result r;
     const uint8_t* end = p + n;
     if (p >= end || *p++ != TAG_SEQUENCE) { r.status = Status::BadResponse; return r; }
     size_t outerLen = 0;
     if (!decLen(p, end, outerLen)) { r.status = Status::BadResponse; return r; }
-    if (p + outerLen > end) end = p + outerLen;
+    // The outer length may only SHRINK the parse window. (It used to grow
+    // `end` past the 2 KB receive buffer, so a crafted reply from any LAN
+    // device could read stack memory into sysDescr or crash the scanner.)
+    if (outerLen < static_cast<size_t>(end - p)) end = p + outerLen;
 
     // version
     if (p >= end || *p++ != TAG_INTEGER) { r.status = Status::BadResponse; return r; }
-    size_t verLen = 0; if (!decLen(p, end, verLen) || p + verLen > end) { r.status = Status::BadResponse; return r; }
+    size_t verLen = 0; if (!decLen(p, end, verLen) || !fits(p, end, verLen)) { r.status = Status::BadResponse; return r; }
     p += verLen;
     // community
     if (p >= end || *p++ != TAG_OCTETSTRING) { r.status = Status::BadResponse; return r; }
-    size_t comLen = 0; if (!decLen(p, end, comLen) || p + comLen > end) { r.status = Status::BadResponse; return r; }
+    size_t comLen = 0; if (!decLen(p, end, comLen) || !fits(p, end, comLen)) { r.status = Status::BadResponse; return r; }
     p += comLen;
     // PDU
     if (p >= end) { r.status = Status::BadResponse; return r; }
     uint8_t pduTag = *p++;
     if (pduTag != TAG_GET_RESPONSE) { r.status = Status::BadResponse; return r; }
-    size_t pduLen = 0; if (!decLen(p, end, pduLen)) { r.status = Status::BadResponse; return r; }
+    size_t pduLen = 0; if (!decLen(p, end, pduLen) || !fits(p, end, pduLen)) { r.status = Status::BadResponse; return r; }
     const uint8_t* pduEnd = p + pduLen;
-    if (pduEnd > end) { r.status = Status::BadResponse; return r; }
     // request-id, error-status, error-index
+    int64_t hdr[3] = { 0, 0, 0 };
     for (int i = 0; i < 3; ++i) {
         if (p >= pduEnd || *p++ != TAG_INTEGER) { r.status = Status::BadResponse; return r; }
-        size_t l = 0; if (!decLen(p, pduEnd, l) || p + l > pduEnd) { r.status = Status::BadResponse; return r; }
+        size_t l = 0; if (!decLen(p, pduEnd, l) || !fits(p, pduEnd, l) || l > 8) { r.status = Status::BadResponse; return r; }
+        hdr[i] = decInteger(p, l);
         p += l;
     }
+    if (reqIdOut) *reqIdOut = hdr[0];
+    // error-status != noError: the agent rejected the request (genErr,
+    // noSuchName, tooBig...). Its varbinds just echo the request, so they
+    // must not be read as data -- a GETNEXT walk would otherwise loop on
+    // the same OID collecting NULLs.
+    if (hdr[1] != 0) { r.status = Status::BadResponse; return r; }
     // varbind list
     if (p >= pduEnd || *p++ != TAG_SEQUENCE) { r.status = Status::BadResponse; return r; }
     size_t vblLen = 0;
-    if (!decLen(p, pduEnd, vblLen) || p + vblLen > pduEnd) { r.status = Status::BadResponse; return r; }
+    if (!decLen(p, pduEnd, vblLen) || !fits(p, pduEnd, vblLen)) { r.status = Status::BadResponse; return r; }
     const uint8_t* vblEnd = p + vblLen;
     while (p < vblEnd) {
         Value v{};
@@ -385,6 +408,7 @@ Result parseResponse(const uint8_t* p, size_t n) {
 // non-blocking + select()-driven so the timeout is honored cleanly.
 Result txn(uint32_t hostOrderIp,
             const std::vector<uint8_t>& pkt,
+            uint32_t reqId,
             int timeoutMs) {
     Result r;
     SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -398,9 +422,15 @@ Result txn(uint32_t hostOrderIp,
     dst.sin_port   = htons(161);
     dst.sin_addr.S_un.S_addr = htonl(hostOrderIp);
 
-    int sent = ::sendto(s, reinterpret_cast<const char*>(pkt.data()),
-                        static_cast<int>(pkt.size()), 0,
-                        reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    // connect() a UDP socket = the stack only delivers datagrams from the
+    // target ip:161, so another host's packet can't be filed as this one's.
+    if (::connect(s, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
+        ::closesocket(s);
+        r.status = Status::Refused;
+        return r;
+    }
+    int sent = ::send(s, reinterpret_cast<const char*>(pkt.data()),
+                      static_cast<int>(pkt.size()), 0);
     if (sent <= 0) {
         ::closesocket(s);
         r.status = Status::Refused;
@@ -420,15 +450,18 @@ Result txn(uint32_t hostOrderIp,
         int n = ::select(0, &rset, nullptr, nullptr, &tv);
         if (n <= 0) break;
         uint8_t buf[2048];
-        sockaddr_in src{}; int slen = sizeof(src);
-        int rn = ::recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0,
-                            reinterpret_cast<sockaddr*>(&src), &slen);
-        ::closesocket(s);
+        int rn = ::recv(s, reinterpret_cast<char*>(buf), sizeof(buf), 0);
         if (rn <= 0) {
+            ::closesocket(s);
+            // ICMP port-unreachable surfaces here as WSAECONNRESET.
             r.status = Status::BadResponse;
             return r;
         }
-        return parseResponse(buf, static_cast<size_t>(rn));
+        int64_t gotId = -1;
+        Result pr = parseResponse(buf, static_cast<size_t>(rn), &gotId);
+        if (gotId != static_cast<int64_t>(reqId)) continue;   // stale / stray
+        ::closesocket(s);
+        return pr;
     }
     ::closesocket(s);
     r.status = Status::Timeout;
@@ -444,7 +477,7 @@ Result get(uint32_t hostOrderIp,
     uint32_t reqId = static_cast<uint32_t>(
         std::chrono::steady_clock::now().time_since_epoch().count() & 0x7FFFFFFF);
     auto pkt = buildRequest(TAG_GET_REQUEST, oids, reqId);
-    return txn(hostOrderIp, pkt, timeoutMs);
+    return txn(hostOrderIp, pkt, reqId, timeoutMs);
 }
 
 Result walk(uint32_t hostOrderIp,
@@ -462,13 +495,14 @@ Result walk(uint32_t hostOrderIp,
         uint32_t reqId = static_cast<uint32_t>(
             std::chrono::steady_clock::now().time_since_epoch().count() & 0x7FFFFFFF) + step;
         auto pkt = buildRequest(TAG_GETNEXT_REQUEST, { current }, reqId);
-        Result r = txn(hostOrderIp, pkt, timeoutMs);
+        Result r = txn(hostOrderIp, pkt, reqId, timeoutMs);
         if (r.status != Status::Ok || r.values.empty()) {
             if (step == 0) return r;             // first hop already failed
             break;                                // partial result is fine
         }
         const Value& v = r.values.front();
         if (v.isException) break;                 // endOfMibView etc.
+        if (v.oid == current) break;              // agent not advancing
         // Stop when the returned OID leaves the subtree.
         if (v.oid.size() < subtreeOid.size()
             || v.oid.compare(0, subtreeOid.size(), subtreeOid) != 0

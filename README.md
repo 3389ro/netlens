@@ -5,7 +5,7 @@ Native Windows · C++20 · Single `.exe` · No installer · No telemetry · No c
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE.txt)
 [![Platform: Windows 7 → 11 x64](https://img.shields.io/badge/Platform-Windows%207%20%E2%86%92%2011%20x64-0078D6)](https://3389.ro/tools/netlens)
-[![Latest: 1.5.14](https://img.shields.io/badge/Latest-1.5.14-B4E04A)](https://github.com/3389ro/netlens/releases/latest)
+[![Latest: 1.5.15](https://img.shields.io/badge/Latest-1.5.15-B4E04A)](https://github.com/3389ro/netlens/releases/latest)
 
 Maintained by [3389 Software Outsourcing](https://3389.ro). Open source under
 the MIT License — see [`LICENSE.txt`](LICENSE.txt) for terms and
@@ -42,7 +42,10 @@ exposure hints; it never asserts a confirmed CVE on any host.
   endpoints — HPE iLO, TP-Link, MikroTik RouterOS, VMware ESXi, Ubiquiti,
   Netgear, Yealink, Synology / Thecus — and never shows a raw page title.
 - **SMB dialect + shares.** Direct SMB negotiation reports SMB 1.0 / 2.x /
-  3.x, with anonymous share enumeration where the host permits it.
+  3.x, with anonymous share enumeration where the host permits it. The
+  RPC probes (server info, shares, net time) run as ANONYMOUS LOGON, so
+  scanning never sends your Windows credentials (NTLM) to the hosts you
+  scan; domain admins can opt in to their logon in Settings.
 - **Live host grid.** Sortable on every column; selection follows the
   IP across mid-scan re-sorts and end-of-scan reshuffles.
 - **Eight UDP discovery probes** per online host (Full Common preset
@@ -60,9 +63,10 @@ exposure hints; it never asserts a confirmed CVE on any host.
   has a copy affordance, plus a single "Copy report" button that
   emits a plain-text block ready to paste into a ticket.
 - **HTML export.** Single self-contained file (embedded CSS, no
-  CDN). Offline hosts hidden by default with an inline note;
+  CDN, no scripts — locked down with a Content-Security-Policy). Offline hosts hidden by default with an inline note;
   per-printer supply cards; per-host UDP discovery cards.
-- **CSV export** with the same data, UTF-8 BOM, RFC-4180-escaped.
+- **CSV export** with the same data, UTF-8 BOM, RFC-4180-escaped, with
+  spreadsheet formula-injection guards on every cell.
 - **No telemetry, no cloud, no auto-update, no registry writes, no
   installer, no admin rights, no `%APPDATA%` footprint.**
 
@@ -106,7 +110,7 @@ NetLens/
 ├── NOTICE.txt
 ├── README.md
 ├── SECURITY.md
-├── VERSION                          ← single source of truth (1.5.14)
+├── VERSION                          ← single source of truth (1.5.15)
 ├── app.manifest
 ├── app.rc
 ├── build.ps1                        ← one-shot Configure + Build

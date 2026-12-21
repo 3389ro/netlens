@@ -25,6 +25,7 @@ constexpr int kId_SkipMac           = 2102;
 constexpr int kId_SkipPorts         = 2103;
 constexpr int kId_SkipFingerprint   = 2104;
 constexpr int kId_SkipClockDrift    = 2105;
+constexpr int kId_SmbUseLogon       = 2106;
 constexpr int kId_BtnOk             = 2201;
 constexpr int kId_BtnCancel         = 2202;
 
@@ -38,6 +39,7 @@ struct State {
     HWND hSkipPorts = nullptr;
     HWND hSkipFingerprint = nullptr;
     HWND hSkipClockDrift = nullptr;
+    HWND hSmbUseLogon = nullptr;
     HWND hOk = nullptr;
     HWND hCancel = nullptr;
 
@@ -174,7 +176,7 @@ void PaintBody(HWND hwnd) {
         PaintCardRect(memDc, card);
         DrawTextLine(memDc, { card.left + dpi::Scale(16), card.top + dpi::Scale(10),
                           card.right, card.top + dpi::Scale(28) },
-                 L"SKIP PHASES",
+                 L"PHASES & PROBES",
                  theme::Fonts().label,
                  theme::Get(theme::Color::TextMuted),
                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
@@ -222,15 +224,15 @@ void DoLayout(HWND hwnd) {
 
     // ---- Skip phases card ----
     const int chkRowH = dpi::Scale(30);
-    int skipHeight = cardTopPad + 5 * chkRowH + cardBotPad;
+    int skipHeight = cardTopPad + 6 * chkRowH + cardBotPad;
     st->skipCardTop = y;
     st->skipCardBot = y + skipHeight;
 
-    const HWND chks[5] = {
+    const HWND chks[6] = {
         st->hSkipDns, st->hSkipMac, st->hSkipPorts,
-        st->hSkipFingerprint, st->hSkipClockDrift
+        st->hSkipFingerprint, st->hSkipClockDrift, st->hSmbUseLogon
     };
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         int cy = y + cardTopPad + i * chkRowH;
         SetWindowPos(chks[i], nullptr, padX + dpi::Scale(16), cy,
                      W - 2 * padX - dpi::Scale(32), chkRowH - dpi::Scale(4),
@@ -282,6 +284,7 @@ void PopulateFromSettings(State& st) {
     SendMessageW(st.hSkipPorts,       BM_SETCHECK, s.skipPorts       ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(st.hSkipFingerprint, BM_SETCHECK, s.skipFingerprint ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(st.hSkipClockDrift,  BM_SETCHECK, s.skipClockDrift  ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st.hSmbUseLogon,     BM_SETCHECK, s.smbUseLogon     ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 // Engine has hard limits ([50, 10000] ms timeout, [1, 1024] parallel,
@@ -319,6 +322,7 @@ void CommitToSettings(State& st) {
     s.skipPorts       = SendMessageW(st.hSkipPorts,       BM_GETCHECK, 0, 0) == BST_CHECKED;
     s.skipFingerprint = SendMessageW(st.hSkipFingerprint, BM_GETCHECK, 0, 0) == BST_CHECKED;
     s.skipClockDrift  = SendMessageW(st.hSkipClockDrift,  BM_GETCHECK, 0, 0) == BST_CHECKED;
+    s.smbUseLogon     = SendMessageW(st.hSmbUseLogon,     BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
 LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -378,6 +382,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 L"Skip service fingerprinting");
             st->hSkipClockDrift  = makeChk(kId_SkipClockDrift,
                 L"Skip clock-drift / time-of-day probe");
+            st->hSmbUseLogon     = makeChk(kId_SmbUseLogon,
+                L"SMB/RPC probes with my Windows logon (domain only \x2014 sends NTLM)");
 
             auto makeBtn = [&](int id, const wchar_t* label, bool def) -> HWND {
                 DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW;
@@ -448,7 +454,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // Checkboxes sit on a Surface card.
             bool onCard = st && (ctrl == st->hSkipDns || ctrl == st->hSkipMac
                               || ctrl == st->hSkipPorts || ctrl == st->hSkipFingerprint
-                              || ctrl == st->hSkipClockDrift);
+                              || ctrl == st->hSkipClockDrift || ctrl == st->hSmbUseLogon);
             COLORREF bg = onCard ? theme::Get(theme::Color::Surface)
                                  : theme::Get(theme::Color::Bg);
             SetTextColor(dc, theme::Get(theme::Color::TextPrimary));
@@ -493,7 +499,7 @@ void SettingsDialog::Show(HWND parent) {
     EnsureRegistered(hi);
 
     const int w = dpi::Scale(540);
-    const int h = dpi::Scale(580);
+    const int h = dpi::Scale(612);
 
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE,

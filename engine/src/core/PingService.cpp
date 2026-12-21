@@ -90,7 +90,10 @@ PingService::Result PingService::ping(uint32_t hostOrderIp, int timeoutMs,
 
         if (ret > 0) {
             auto* reply = reinterpret_cast<ICMP_ECHO_REPLY*>(replyBuf);
-            if (reply->Status == IP_SUCCESS) {
+            // The reply must come FROM the target: a .255 / .0 entry in a
+            // dash range is a directed broadcast that some embedded box
+            // answers, which used to create a phantom "online" host.
+            if (reply->Status == IP_SUCCESS && reply->Address == dst) {
                 out.success     = true;
                 out.roundTripMs = reply->RoundTripTime;
                 if (out.roundTripMs == 0) out.roundTripMs = 1;

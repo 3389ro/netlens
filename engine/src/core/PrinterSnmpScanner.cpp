@@ -358,8 +358,23 @@ PrinterInfo PrinterSnmpScanner::probe(uint32_t hostOrderIp,
         return info;
     }
     if (cancel.load(std::memory_order_relaxed)) return info;
-    auto walk = snmp::walk(hostOrderIp, kPrtMarkerSuppliesTable,
-                            timeoutMs, /*maxValues=*/128, cancel);
+    // Walk ONLY the four columns we read (type, description, max capacity,
+    // level), one subtree each. Walking the whole entry cost 9 GETNEXT round
+    // trips per supply row, and the 128-value cap ran out before column 9
+    // (the level) on MFPs with 15+ supply rows.
+    snmp::Result walk;
+    walk.status = snmp::Status::Timeout;
+    for (int col : { kColMarkerType, kColMarkerDescr, kColMarkerMaxCap, kColMarkerLevel }) {
+        if (cancel.load(std::memory_order_relaxed)) break;
+        const std::string colOid = std::string(kPrtMarkerSuppliesTable) + "." + std::to_string(col);
+        auto part = snmp::walk(hostOrderIp, colOid, timeoutMs, /*maxValues=*/64, cancel);
+        if (part.status == snmp::Status::Ok) {
+            walk.status = snmp::Status::Ok;
+            for (auto& v : part.values) walk.values.push_back(std::move(v));
+        } else if (col == kColMarkerType && part.status == snmp::Status::Timeout) {
+            break;   // agent went silent -- don't spend 3 more timeouts
+        }
+    }
     if (walk.status != snmp::Status::Ok || walk.values.empty()) {
         return info;
     }
@@ -386,14 +401,20 @@ PrinterInfo PrinterSnmpScanner::probe(uint32_t hostOrderIp,
             case kColMarkerDescr:
                 if (v.type == snmp::ValueType::OctetString) {
                     r.descr = utf8To(v.asText);
+                    // Supplies travel as TAB / CRLF separated records:
+                    // device text must not be able to add rows or columns.
+                    for (auto& c : r.descr) if (c < L' ') c = L' ';
+                    if (r.descr.size() > 128) r.descr.resize(128);
                     trimText(r.descr);
                 }
                 break;
             case kColMarkerLevel:
-                if (v.type == snmp::ValueType::Integer) r.level = v.asInt;
+                if (v.type == snmp::ValueType::Integer)
+                    r.level = std::clamp<int64_t>(v.asInt, -3, INT32_MAX);
                 break;
             case kColMarkerMaxCap:
-                if (v.type == snmp::ValueType::Integer) r.maxCap = v.asInt;
+                if (v.type == snmp::ValueType::Integer)
+                    r.maxCap = std::clamp<int64_t>(v.asInt, -3, INT32_MAX);
                 break;
             default: break;
         }

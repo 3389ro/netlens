@@ -62,14 +62,16 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName",      "3389.ro"
-            VALUE "FileDescription",  "NetLens \x2014 portable LAN scanner"
+            VALUE "CompanyName",      "3389 Software Outsourcing SRL"
+            VALUE "FileDescription",  "NetLens \x2014 portable LAN inventory and security scanner for Windows"
             VALUE "ProductName",      "NetLens"
             VALUE "FileVersion",      NETLENS_VERSION_STR
             VALUE "ProductVersion",   NETLENS_VERSION_STR
-            VALUE "LegalCopyright",   "Built by 3389.ro"
+            VALUE "LegalCopyright",   "Copyright \xA9 2026 3389 Software Outsourcing SRL"
+            VALUE "LegalTrademarks",  "NetLens is a trademark of 3389 Software Outsourcing SRL"
             VALUE "OriginalFilename", "NetLens.exe"
             VALUE "InternalName",     "NetLens"
+            VALUE "Comments",         "Portable single-file Windows utility \x2014 https://3389.ro/tools/netlens \xB7 https://github.com/3389ro/netlens"
         END
     END
     BLOCK "VarFileInfo"

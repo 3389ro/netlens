@@ -4,6 +4,81 @@ All notable changes to the project, version by version. Each entry maps to
 the matching tag and `release/<version>/NetLens.exe` binary on the
 [Releases page](https://github.com/3389ro/netlens/releases).
 
+## [1.5.15] — 2026-12-21
+
+**Theme: security hardening, scan accuracy and fewer false positives.**
+
+A full review of the engine parsers, the scan pipeline and the UI. No new
+scan features — this release makes the existing ones safer, more accurate
+and faster on silent hosts.
+
+### Security
+
+- **SNMP parser:** a crafted reply with an oversized outer length could make
+  the BER parser read past its receive buffer. Every length is now checked
+  against the bytes actually received; request-id, error-status and
+  error-index are decoded, and replies whose request-id does not match are
+  ignored instead of accepted.
+- **No credentials sent to scanned hosts:** the SMB RPC probes (server info,
+  share list, net time) now run as ANONYMOUS LOGON, so a scan never sends the
+  user's NTLM response to the hosts it touches. Domain admins can opt back in
+  under *Settings → SMB/RPC probes with my Windows logon*.
+- **HTTPS probes** no longer follow redirects to other hosts, never send
+  Windows credentials or cookies, and have an overall body deadline (a slow
+  "tarpit" server can no longer hold a worker).
+- **Details pane:** "open share" only opens a plain `\\ip\share` folder and
+  finding links only open `https://` URLs — names and URLs that come from the
+  network can no longer launch files or other URL schemes.
+- **Reports:** the HTML report carries a strict Content-Security-Policy and
+  strips bidi-override characters; the CSV export neutralises formula
+  triggers after in-cell separators and quotes cells containing `;` or tabs.
+- **PostgreSQL probe** sends only an SSLRequest (no StartupMessage, no user
+  name) and still reports whether the server offers TLS.
+- Remote share names, SNMP strings and SSDP / DNS-TXT text are sanitised
+  (control and bidi characters, length caps) before they reach the UI.
+- Binary hardening: Control Flow Guard, high-entropy ASLR, DEP and a
+  System32-only search path for dependent DLLs; the manifest and version
+  resource now carry the full product identity.
+
+### Fixed
+
+- **Port scanner:** connects that complete after the first `select()` pass
+  are no longer lost (slow hosts reported fewer open ports than they had);
+  the open-port count now counts open ports, not probed ones; transient local
+  socket exhaustion is retried instead of being reported as "closed".
+- **Deep + All Ports** on a host with no open ports in 1–1024 skips the
+  remaining 64k probes (seconds instead of minutes per silent host) and
+  progress stays exact.
+- **SMB:** the SMB2 negotiate context was misaligned (some servers rejected
+  it); SMB1 replies with an error status are no longer read as a dialect;
+  hosts that are silent on 445 skip the follow-up RPC probes.
+- **Ping:** an ICMP reply is only accepted when it comes from the address
+  that was pinged.
+- **HTML export** after a finished scan now shows the real range, start time
+  and Completed / Cancelled status.
+- Cancelled scans no longer publish half-probed hosts as offline; Discovery
+  mode no longer runs web-UI / iLO probes.
+- Printer supplies: each Printer-MIB column is walked separately (no more
+  truncated supply lists on printers with many consumables).
+- A critical / high security finding now raises the host's risk level.
+- UI: Start / Stop double-clicks, Clear during a scan, an empty or invalid
+  Custom Ports value, sort order of offline hosts by RTT, the details-pane
+  hit areas after scrolling, a clipboard handle leak and a DPI-change jump
+  are fixed. Tiered (Deep → All Ports) scans clean up correctly when they
+  are cancelled or fail to start.
+
+### Fewer false positives
+
+- regreSSHion is reported as *verify* (medium) on distro OpenSSH builds that
+  ship back-ported fixes; Tomcat, Citrix, Cisco and SMBGhost findings now need
+  a matching product signal before they are rated critical; MikroTik and
+  Synology versions are only read from a matching product fingerprint.
+- ASUSTOR NAS units are no longer classified as ASUS routers; Samsung TV
+  detection needs a TV-specific port signature; Windows / Linux / NAS hosts
+  are no longer promoted to "router".
+- Zebra label printers are recognised from the OUI or SNMP sysDescr, not from
+  a guessed vendor name.
+
 ## [1.5.14] — 2026-05-28
 
 ### Fixed

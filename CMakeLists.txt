@@ -34,6 +34,20 @@ if (MSVC)
         /GR-                          # no RTTI
         /Zc:inline
         /Gy /Gw
+        /guard:cf                     # Control Flow Guard (anti-ROP heuristic)
+    )
+
+    # Security / hardening linker flags. /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+    # are usually MSVC defaults but explicit is better; /guard:cf needs the
+    # matching link flag; /DEPENDENTLOADFLAG:0x800 forces dependent DLLs to
+    # load only from %SystemRoot%\System32 (LOAD_LIBRARY_SEARCH_SYSTEM32),
+    # closing the classic DLL-hijack window on portable executables.
+    add_link_options(
+        /guard:cf
+        /DYNAMICBASE
+        /NXCOMPAT
+        /HIGHENTROPYVA
+        /DEPENDENTLOADFLAG:0x800
     )
     add_compile_options(
         $<$<CONFIG:Release>:/O2>

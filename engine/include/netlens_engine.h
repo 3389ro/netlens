@@ -55,6 +55,10 @@ typedef struct {
     // Gateway IP — strongest "this host is the router" signal for the
     // device classifier. Optional; pass NULL to skip.
     const char* gateway_ip;
+    // v1.5.15 — 1 = run the SMB RPC probes (NetServerGetInfo / NetShareEnum /
+    // NetRemoteTOD) with the logged-on user's Windows credentials. Default 0:
+    // they run as ANONYMOUS LOGON, so no NTLM response is sent to any host.
+    int32_t smb_use_logon_credentials;
 } nl_scan_opts_t;
 
 // Creates a scanner instance. Returns NULL on failure.

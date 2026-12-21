@@ -1487,6 +1487,11 @@ void UpdatePillFromState(State& s) {
     using PS = State::PillState;
     const auto& stats = App::Instance().Stats();
 
+    if (!App::Instance().EngineOk()) {
+        s.pillState = PS::Error;
+        s.pillText  = L"Engine init failed";
+        return;
+    }
     if (s.lastStartFailed) {
         s.pillState = PS::Error;
         s.pillText  = L"Error";
@@ -1668,6 +1673,30 @@ std::wstring AskSavePath(HWND owner, const wchar_t* defName,
     return std::wstring(buf);
 }
 
+// Full text of an edit control (no fixed 255-char buffer: a long Custom
+// Ports list used to be cut mid-entry, so "...,8443" became port 84).
+std::wstring ReadEditText(HWND h) {
+    const int n = GetWindowTextLengthW(h);
+    if (n <= 0) return {};
+    std::wstring t(static_cast<size_t>(n) + 1, L'\0');
+    const int got = GetWindowTextW(h, t.data(), n + 1);
+    t.resize(got > 0 ? static_cast<size_t>(got) : 0);
+    return t;
+}
+
+// Custom Ports must be digits, commas, dashes and spaces with at least one
+// number -- an empty box used to fall back silently to the engine's
+// "common" preset, and "abc" scanned zero ports without a word.
+bool CustomPortsLookValid(const std::wstring& csv) {
+    bool digit = false;
+    for (wchar_t c : csv) {
+        if (c >= L'0' && c <= L'9') { digit = true; continue; }
+        if (c == L',' || c == L'-' || c == L' ' || c == L';' || c == L'\t') continue;
+        return false;
+    }
+    return digit;
+}
+
 void DoStartScan(HWND hwnd, State& s) {
     if (!App::Instance().EngineOk()) {
         MessageBoxW(hwnd, L"Engine is not available.",
@@ -1684,8 +1713,13 @@ void DoStartScan(HWND hwnd, State& s) {
         return;
     }
     if (App::Instance().CurrentPreset() == ScanPreset::CustomPorts) {
-        wchar_t cp[256] = {};
-        GetWindowTextW(s.customPortsEdit, cp, 256);
+        const std::wstring cp = ReadEditText(s.customPortsEdit);
+        if (!CustomPortsLookValid(cp)) {
+            MessageBoxW(hwnd, L"Enter the ports to scan, e.g. 22, 80, 443, 8000-8100.",
+                        L"NetLens", MB_OK | MB_ICONINFORMATION);
+            SetFocus(s.customPortsEdit);
+            return;
+        }
         App::Instance().SetCustomPortsCsv(cp);
     }
 
@@ -2009,6 +2043,9 @@ void HandleCommand(HWND hwnd, State& s, int id, int notifyCode) {
 
         case IDM_FILE_START:
         case IDC_START_BTN:
+            // Owner-draw buttons send BN_DOUBLECLICKED for the second click
+            // of a double-click: that used to start and immediately cancel.
+            if (id == IDC_START_BTN && notifyCode == BN_DOUBLECLICKED) return;
             // Same button is "Start scan" at idle and "Cancel" while
             // scanning — route to the right handler based on live state.
             // While userCancelled is still pending engine wind-down, the
@@ -2018,8 +2055,12 @@ void HandleCommand(HWND hwnd, State& s, int id, int notifyCode) {
             if (s.userCancelled && App::Instance().IsScanning()) {
                 return; // engine busy unwinding — wait for it
             }
-            if (App::Instance().IsScanning()) {
-                DoCancelScan(hwnd, s);
+            // Act on what the button SHOWS, not only the live engine state:
+            // a click on the red "Cancel" in the ~100 ms between the engine
+            // finishing and the final snapshot used to start a new scan.
+            if (App::Instance().IsScanning()
+                || s.toolbarModeCache == static_cast<int>(ToolbarMode::Scanning)) {
+                if (App::Instance().IsScanning()) DoCancelScan(hwnd, s);
             } else {
                 DoStartScan(hwnd, s);
             }
@@ -2031,6 +2072,15 @@ void HandleCommand(HWND hwnd, State& s, int id, int notifyCode) {
 
         case IDM_FILE_CLEAR:
         case IDC_CLEAR_BTN:
+            // Ctrl+L / File > Clear were not gated like the button: clearing
+            // mid-scan detached the UI from a still-running engine and left
+            // the toolbar stuck on "Cancelling...".
+            if (App::Instance().IsScanning()
+                || s.toolbarModeCache == static_cast<int>(ToolbarMode::Scanning)
+                || s.toolbarModeCache == static_cast<int>(ToolbarMode::Cancelling)) {
+                MessageBeep(MB_ICONWARNING);
+                return;
+            }
             DoClear(hwnd, s);
             return;
 
@@ -2326,9 +2376,7 @@ void HandleCommand(HWND hwnd, State& s, int id, int notifyCode) {
 
         case IDC_CUSTOM_PORTS_EDIT:
             if (notifyCode == EN_CHANGE) {
-                wchar_t cp[256] = {};
-                GetWindowTextW(s.customPortsEdit, cp, 256);
-                App::Instance().SetCustomPortsCsv(cp);
+                App::Instance().SetCustomPortsCsv(ReadEditText(s.customPortsEdit));
             }
             return;
 
@@ -2628,7 +2676,19 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_DPICHANGED: {
+            // Layout is pinned to 96 DPI (Dpi.cpp kForce96Dpi): the DPI value
+            // never changes, so don't rebuild (= delete) fonts other windows
+            // still hold, and don't apply Windows' DPI-scaled rectangle --
+            // the window used to grow 1.5x on a 150% monitor with the
+            // content unchanged. Just follow the suggested position.
+            const uint32_t before = dpi::g_dpi;
             dpi::Update(HIWORD(wp));
+            if (dpi::g_dpi == before) {
+                auto* prc = reinterpret_cast<RECT*>(lp);
+                SetWindowPos(hwnd, nullptr, prc->left, prc->top, 0, 0,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+                return 0;
+            }
             theme::Rebuild(dpi::g_dpi);
 
             if (State* st = GetState(hwnd)) {

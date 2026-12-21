@@ -478,6 +478,7 @@ struct ScanOptions {
     bool          skipClockDrift  = false;
     bool          skipUdpDiscovery = false;  // skip UDP probes (NBNS/NTP/SSDP/mDNS/SQL Browser/DNS/LLMNR/IPMI)
     bool          skipPrinterSnmp  = false;  // skip Printer-MIB SNMP probe entirely
+    bool          smbUseLogon         = false;// SMB RPC probes with the user's credentials (opt-in)
     bool          wantPrinterSupplies = true;// false on Quick: vendor/model only, skip the prtMarkerSupplies walk
     int           fingerprintTimeoutMs = 600;
 

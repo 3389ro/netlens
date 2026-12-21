@@ -128,6 +128,76 @@ bool titleIsJunk(std::wstring tl) {
     return false;
 }
 
+// Read until close / cap / overall deadline. SO_RCVTIMEO only bounds ONE
+// recv(): a device dripping a byte per second used to hold the worker for
+// hours (64 KB x per-recv timeout) and made Stop wait for it.
+void recvBounded(SOCKET sock, std::vector<char>& out, size_t cap, int timeoutMs) {
+    const ULONGLONG deadline = ::GetTickCount64()
+                             + 2ull * static_cast<ULONGLONG>(timeoutMs > 0 ? timeoutMs : 1500);
+    char chunk[4096];
+    while (out.size() < cap) {
+        const ULONGLONG now = ::GetTickCount64();
+        if (now >= deadline) break;
+        DWORD left = static_cast<DWORD>(deadline - now);
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&left), sizeof(left));
+        int n = ::recv(sock, chunk, sizeof(chunk), 0);
+        if (n <= 0) break;
+        out.insert(out.end(), chunk, chunk + n);
+    }
+}
+
+// Non-blocking connect wait. Winsock reports a refused non-blocking connect
+// in exceptfds, not writefds -- watching only writefds waited the full
+// timeout on every closed port.
+bool waitConnected(SOCKET sock, int timeoutMs) {
+    fd_set wfds; FD_ZERO(&wfds); FD_SET(sock, &wfds);
+    fd_set efds; FD_ZERO(&efds); FD_SET(sock, &efds);
+    timeval tv; tv.tv_sec = timeoutMs / 1000; tv.tv_usec = (timeoutMs % 1000) * 1000;
+    int rc = ::select(0, nullptr, &wfds, &efds, &tv);
+    if (rc <= 0 || FD_ISSET(sock, &efds) || !FD_ISSET(sock, &wfds)) return false;
+    int sockErr = 0; int sockErrLen = sizeof(sockErr);
+    return ::getsockopt(sock, SOL_SOCKET, SO_ERROR,
+                        reinterpret_cast<char*>(&sockErr), &sockErrLen) == 0
+        && sockErr == 0;
+}
+
+// Same-origin check for an HTTPS Location header. Accepts absolute
+// https://<ip>[:port]/path, protocol-relative //<ip>..., and paths.
+bool sameOriginHttpsLocation(std::wstring loc, const std::wstring& ip, int curPort,
+                             int& outPort, std::wstring& outPath) {
+    while (!loc.empty() && std::iswspace(static_cast<wint_t>(loc.front()))) loc.erase(loc.begin());
+    while (!loc.empty() && std::iswspace(static_cast<wint_t>(loc.back())))  loc.pop_back();
+    if (loc.empty()) return false;
+    std::wstring lower = loc;
+    for (auto& c : lower) c = static_cast<wchar_t>(std::towlower(c));
+    std::wstring rest;
+    if (lower.rfind(L"https://", 0) == 0)      rest = loc.substr(8);
+    else if (lower.rfind(L"http://", 0) == 0)  return false;   // downgrade: stop
+    else if (loc.rfind(L"//", 0) == 0)         rest = loc.substr(2);
+    else {
+        outPort = curPort;
+        outPath = (loc[0] == L'/') ? loc : (L"/" + loc);
+        return true;
+    }
+    size_t slash = rest.find(L'/');
+    std::wstring authority = rest.substr(0, slash);
+    outPath = (slash == std::wstring::npos) ? std::wstring(L"/") : rest.substr(slash);
+    size_t colon = authority.find(L':');
+    std::wstring host = authority.substr(0, colon);
+    if (host != ip) return false;                  // other host: never follow
+    outPort = 443;
+    if (colon != std::wstring::npos) {
+        int p = _wtoi(authority.c_str() + colon + 1);
+        if (p < 1 || p > 65535) return false;
+        outPort = p;
+    }
+    return true;
+}
+
+std::wstring fetchHttpsHop(const std::wstring& ip, int port, const std::wstring& path,
+                           int timeoutMs, int hopsLeft);
+
 } // anonymous namespace
 
 // =============================================================================
@@ -169,13 +239,7 @@ std::wstring WebUiProbe::fetchHttp(const std::wstring& ip, int port,
         ::closesocket(sock);
         return {};
     }
-    fd_set wfds; FD_ZERO(&wfds); FD_SET(sock, &wfds);
-    timeval tv; tv.tv_sec = timeoutMs / 1000; tv.tv_usec = (timeoutMs % 1000) * 1000;
-    rc = ::select(0, nullptr, &wfds, nullptr, &tv);
-    if (rc <= 0) { ::closesocket(sock); return {}; }
-    int sockErr = 0; int sockErrLen = sizeof(sockErr);
-    if (::getsockopt(sock, SOL_SOCKET, SO_ERROR,
-                      reinterpret_cast<char*>(&sockErr), &sockErrLen) != 0 || sockErr != 0) {
+    if (!waitConnected(sock, timeoutMs)) {
         ::closesocket(sock);
         return {};
     }
@@ -205,12 +269,7 @@ std::wstring WebUiProbe::fetchHttp(const std::wstring& ip, int port,
 
     std::vector<char> body;
     body.reserve(8192);
-    char chunk[4096];
-    while (body.size() < 65536) {
-        int n = ::recv(sock, chunk, sizeof(chunk), 0);
-        if (n <= 0) break;
-        body.insert(body.end(), chunk, chunk + n);
-    }
+    recvBounded(sock, body, 65536, timeoutMs);
 
     ::closesocket(sock);
 
@@ -225,7 +284,13 @@ std::wstring WebUiProbe::fetchHttp(const std::wstring& ip, int port,
 std::wstring WebUiProbe::fetchHttps(const std::wstring& ip, int port,
                                       const std::wstring& path, int timeoutMs) {
     if (!isValidIpv4(ip)) return {};
+    return fetchHttpsHop(ip, port, path, timeoutMs, /*hopsLeft=*/2);
+}
 
+namespace {
+
+std::wstring fetchHttpsHop(const std::wstring& ip, int port, const std::wstring& path,
+                           int timeoutMs, int hopsLeft) {
     HINTERNET session = ::WinHttpOpen(kBrowserUserAgent,
                                         WINHTTP_ACCESS_TYPE_NO_PROXY,
                                         WINHTTP_NO_PROXY_NAME,
@@ -257,14 +322,46 @@ std::wstring WebUiProbe::fetchHttps(const std::wstring& ip, int port,
                     | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
     ::WinHttpSetOption(request, WINHTTP_OPTION_SECURITY_FLAGS,
                         &secFlags, sizeof(secFlags));
+    // No automatic redirects (WinHTTP would follow up to 10 hops to ANY
+    // host -- same-origin hops are followed by hand below), no automatic
+    // NTLM / Negotiate logon with the scanning user's credentials, no
+    // cookies, and a bound on the wait for response headers (default 90 s).
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    ::WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+    DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+    ::WinHttpSetOption(request, WINHTTP_OPTION_AUTOLOGON_POLICY, &autologon, sizeof(autologon));
+    DWORD disable = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
+    ::WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
+    DWORD respTo = static_cast<DWORD>(timeoutMs) * 2;
+    ::WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &respTo, sizeof(respTo));
 
     std::vector<char> body;
     body.reserve(8192);
+    std::wstring nextPath;
+    int nextPort = port;
     if (::WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
         && ::WinHttpReceiveResponse(request, nullptr)) {
+        DWORD status = 0, slen = sizeof(status);
+        ::WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen,
+                              WINHTTP_NO_HEADER_INDEX);
+        if (hopsLeft > 0 && (status == 301 || status == 302 || status == 303
+                          || status == 307 || status == 308)) {
+            wchar_t loc[1024] = {};
+            DWORD llen = sizeof(loc);
+            if (::WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION,
+                                      WINHTTP_HEADER_NAME_BY_INDEX, loc, &llen,
+                                      WINHTTP_NO_HEADER_INDEX)) {
+                std::wstring p;
+                if (sameOriginHttpsLocation(loc, ip, port, nextPort, p)) nextPath = p;
+            }
+        }
+        const ULONGLONG deadline = ::GetTickCount64()
+                                 + 2ull * static_cast<ULONGLONG>(timeoutMs);
         DWORD avail = 0;
-        while (::WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
+        while (nextPath.empty() && ::GetTickCount64() < deadline
+               && ::WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
             if (avail > 4096) avail = 4096;
             std::vector<char> chunk(avail);
             DWORD read = 0;
@@ -279,9 +376,13 @@ std::wstring WebUiProbe::fetchHttps(const std::wstring& ip, int port,
     ::WinHttpCloseHandle(connect);
     ::WinHttpCloseHandle(session);
 
+    if (!nextPath.empty())
+        return fetchHttpsHop(ip, nextPort, nextPath, timeoutMs, hopsLeft - 1);
     if (body.empty()) return {};
     return fromUtf8Lossy(body.data(), body.size());
 }
+
+} // anonymous namespace
 
 // =============================================================================
 // detectJsRedirect — stub-page JS or <meta refresh> redirect target
@@ -819,13 +920,7 @@ std::wstring WebUiProbe::fetchHttpPost(const std::wstring& ip, int port,
         ::closesocket(sock);
         return {};
     }
-    fd_set wfds; FD_ZERO(&wfds); FD_SET(sock, &wfds);
-    timeval tv; tv.tv_sec = timeoutMs / 1000; tv.tv_usec = (timeoutMs % 1000) * 1000;
-    rc = ::select(0, nullptr, &wfds, nullptr, &tv);
-    if (rc <= 0) { ::closesocket(sock); return {}; }
-    int sockErr = 0; int sockErrLen = sizeof(sockErr);
-    if (::getsockopt(sock, SOL_SOCKET, SO_ERROR,
-                      reinterpret_cast<char*>(&sockErr), &sockErrLen) != 0 || sockErr != 0) {
+    if (!waitConnected(sock, timeoutMs)) {
         ::closesocket(sock);
         return {};
     }
@@ -862,12 +957,7 @@ std::wstring WebUiProbe::fetchHttpPost(const std::wstring& ip, int port,
 
     std::vector<char> resp;
     resp.reserve(8192);
-    char chunk[4096];
-    while (resp.size() < 65536) {
-        int n = ::recv(sock, chunk, sizeof(chunk), 0);
-        if (n <= 0) break;
-        resp.insert(resp.end(), chunk, chunk + n);
-    }
+    recvBounded(sock, resp, 65536, timeoutMs);
     ::closesocket(sock);
 
     if (resp.empty()) return {};

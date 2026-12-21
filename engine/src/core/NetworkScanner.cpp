@@ -10,6 +10,7 @@
 #include "PingService.h"
 #include "PortScanner.h"
 #include "RiskAnalyzer.h"
+#include "ScanPresetService.h"
 #include "SecurityAdvisor.h"
 #include "PrinterSnmpScanner.h"
 #include "ServiceFingerprinter.h"
@@ -92,6 +93,33 @@ const std::vector<int>& fastDiscoveryPorts() {
     static const std::vector<int> kPorts(std::begin(kFastDiscoveryPorts),
                                          std::end(kFastDiscoveryPorts));
     return kPorts;
+}
+
+// Deep mode + a port list bigger than this: hosts silent to ICMP/ARP are
+// first probed on a "gate" subset (see deepGateSplit) before the full list.
+constexpr size_t kDeepGateThreshold = 1024;
+
+// Split `ports` (order preserved) into the gate -- 1..1024, the "common"
+// preset and the fast-discovery set -- and the remaining tail.
+void deepGateSplit(const std::vector<int>& ports,
+                   std::vector<int>& gate, std::vector<int>& rest) {
+    static const std::vector<bool> kInGate = [] {
+        std::vector<bool> g(65536, false);
+        for (int p = 1; p <= 1024; ++p) g[static_cast<size_t>(p)] = true;
+        if (const ScanPreset* common = ScanPresetService::find(L"common"))
+            for (int p : common->ports)
+                if (p >= 1 && p <= 65535) g[static_cast<size_t>(p)] = true;
+        for (int p : fastDiscoveryPorts())
+            if (p >= 1 && p <= 65535) g[static_cast<size_t>(p)] = true;
+        return g;
+    }();
+    gate.clear(); rest.clear();
+    gate.reserve(1100);
+    rest.reserve(ports.size());
+    for (int p : ports) {
+        if (p >= 1 && p <= 65535 && kInGate[static_cast<size_t>(p)]) gate.push_back(p);
+        else rest.push_back(p);
+    }
 }
 
 // True when `hostIp` (host byte order) belongs to the machine running the
@@ -235,6 +263,14 @@ ScanResult scanOneHost(uint32_t hostIp,
     PortScanner::OpenPortsCallback onOpenPorts =
         [&](const std::vector<PortStatus>& openSnapshot) {
             r.ports = openSnapshot;
+            // Deep-mode TCP fallback: a host that ignored ICMP/ARP is online
+            // the moment a port answers -- not only after the whole sweep
+            // (which on All Ports can take many minutes). Without this the
+            // row sat in the grid as "Offline / Device unreachable".
+            if (!r.isOnline && !openSnapshot.empty()) {
+                r.isOnline  = true;
+                r.discovery = DiscoveryMethod::TcpFallback;
+            }
             RiskAnalyzer::evaluate(r);
             emit();
         };
@@ -283,9 +319,41 @@ ScanResult scanOneHost(uint32_t hostIp,
             case ScanMode::Deep: {
                 if (!wantPorts) break;
                 if (cancel.load(std::memory_order_relaxed)) break;
-                auto full = PortScanner::scanHost(hostIp, opts.ports,
-                                                  opts.timeoutMs, cancel,
-                                                  probesDone, onOpenPorts);
+                std::vector<PortStatus> full;
+                if (opts.ports.size() > kDeepGateThreshold) {
+                    // Big port list (All Ports) on a host that answered
+                    // neither ICMP nor ARP: first check the well-known range
+                    // (1-1024) + the common set, and only run the full sweep
+                    // when one of those answers. An empty address used to
+                    // cost the complete 65,535-port sweep (~14 min each).
+                    std::vector<int> gate, rest;
+                    deepGateSplit(opts.ports, gate, rest);
+                    full = PortScanner::scanHost(hostIp, gate, opts.timeoutMs,
+                                                 cancel, probesDone, onOpenPorts);
+                    if (!full.empty() && !cancel.load(std::memory_order_relaxed)) {
+                        const std::vector<PortStatus> gateOpen = full;
+                        PortScanner::OpenPortsCallback onMore =
+                            [&](const std::vector<PortStatus>& moreSnap) {
+                                std::vector<PortStatus> merged = gateOpen;
+                                merged.insert(merged.end(), moreSnap.begin(), moreSnap.end());
+                                onOpenPorts(merged);
+                            };
+                        auto more = PortScanner::scanHost(hostIp, rest, opts.timeoutMs,
+                                                          cancel, probesDone, onMore);
+                        full.insert(full.end(), more.begin(), more.end());
+                        std::sort(full.begin(), full.end(),
+                                  [](const PortStatus& a, const PortStatus& b) { return a.port < b.port; });
+                    } else if (probesDone && !cancel.load(std::memory_order_relaxed)) {
+                        // Credit the skipped tail so the progress estimate
+                        // (hosts x ports) still reaches 100%.
+                        probesDone->fetch_add(static_cast<int64_t>(rest.size()),
+                                              std::memory_order_relaxed);
+                    }
+                } else {
+                    full = PortScanner::scanHost(hostIp, opts.ports,
+                                                 opts.timeoutMs, cancel,
+                                                 probesDone, onOpenPorts);
+                }
                 if (anyPortOpen(full)) {
                     r.isOnline  = true;
                     r.discovery = DiscoveryMethod::TcpFallback;
@@ -316,6 +384,10 @@ ScanResult scanOneHost(uint32_t hostIp,
     const bool wantFingerprint = r.isOnline
                               && !opts.skipFingerprint
                               && opts.mode != ScanMode::DiscoveryOnly;
+    // Set by the SMB block below when 445 accepted the connection but never
+    // answered a NEGOTIATE: every Net* RPC (and net time) would just wait
+    // out the same silence, each holding one of the 48 global RPC slots.
+    bool smbSilent = false;
     if (wantFingerprint && !cancel.load(std::memory_order_relaxed)) {
         ServiceFingerprinter::Options fo;
         fo.timeoutMs = opts.fingerprintTimeoutMs;
@@ -359,10 +431,16 @@ ScanResult scanOneHost(uint32_t hostIp,
                 if (p.isOpen && p.port == 445) { smbOpen = true; break; }
             }
             if (smbOpen) {
+                // NEGOTIATE first (v1.5.15): a host that is silent on it is
+                // silent on the RPCs too, so they are skipped.
+                auto smb = ServiceFingerprinter::queryWindowsSmbDialect(
+                    r.ipAddress, opts.fingerprintTimeoutMs, &smbSilent);
+
                 ServiceFingerprinter::WindowsServerInfo win{};
-                if (!isLocalHost(hostIp)) {
+                if (!isLocalHost(hostIp) && !smbSilent
+                    && !cancel.load(std::memory_order_relaxed)) {
                     win = ServiceFingerprinter::queryWindowsServerInfo(
-                        r.ipAddress, opts.fingerprintTimeoutMs);
+                        r.ipAddress, opts.fingerprintTimeoutMs, opts.smbUseLogon);
 
                     // Hostname enrichment from NetBIOS / SMB computer name.
                     // Independent of fingerprint emission. Skip a "name"
@@ -372,8 +450,6 @@ ScanResult scanOneHost(uint32_t hostIp,
                         r.hostname = win.computerName;
                 }
 
-                auto smb = ServiceFingerprinter::queryWindowsSmbDialect(
-                    r.ipAddress, opts.fingerprintTimeoutMs);
                 if (smb.port != 0) {
                     // To avoid two near-duplicate 445/tcp rows in the report
                     // (one labelled "Windows 10.0" via NetServerGetInfo and
@@ -404,9 +480,9 @@ ScanResult scanOneHost(uint32_t hostIp,
                 // enumeration and returns nothing. Runs on self too — the
                 // scanning host's own shares are worth auditing (and a
                 // self-connect to \\ourip\ enumerates fine).
-                if (!cancel.load(std::memory_order_relaxed)) {
+                if (!smbSilent && !cancel.load(std::memory_order_relaxed)) {
                     auto shares = ServiceFingerprinter::queryShares(
-                        r.ipAddress, opts.fingerprintTimeoutMs);
+                        r.ipAddress, opts.fingerprintTimeoutMs, opts.smbUseLogon);
                     if (!shares.empty()) {
                         std::wstring blob;
                         for (const auto& line : shares) {
@@ -489,9 +565,9 @@ ScanResult scanOneHost(uint32_t hostIp,
             for (const auto& p : r.ports) {
                 if (p.isOpen && p.port == 445) { smbOpen = true; break; }
             }
-            if (smbOpen) {
+            if (smbOpen && !smbSilent) {
                 r.clockDrift = ServiceFingerprinter::queryWindowsTimeOfDay(
-                    r.ipAddress, opts.fingerprintTimeoutMs);
+                    r.ipAddress, opts.fingerprintTimeoutMs, opts.smbUseLogon);
             }
         }
 
@@ -667,6 +743,8 @@ ScanResult scanOneHost(uint32_t hostIp,
             // Promote SNMP-derived vendor/model into the host's enrichment
             // fields when they were empty — significantly better text than
             // a raw OUI vendor.
+            const bool ouiZebra = r.vendor.find(L"Zebra") != std::wstring::npos
+                               || r.vendor.find(L"ZEBRA") != std::wstring::npos;
             if (!pi.vendor.empty() && r.vendor.empty()) r.vendor = pi.vendor;
             // Note: r.deviceType is left to the classifier — Printer-MIB
             // alone can mis-classify a multi-function box.
@@ -681,12 +759,15 @@ ScanResult scanOneHost(uint32_t hostIp,
             // community. We send the bytes ONLY when the host is already
             // confirmed Zebra (OUI vendor or SNMP sysDescr) and 9100 is open
             // — a non-Zebra 9100 would treat the SGD text as a print job.
+            // Evidence must be the MAC OUI or the device's own sysDescr. NOT
+            // the SNMP-guessed vendor: that also matches the admin-chosen
+            // sysName, so a TSC / Sato / Honeywell printer named "zebra-dock"
+            // used to receive the getvar lines and print them as a job.
             const bool zebra =
-                   (r.vendor.find(L"Zebra") != std::wstring::npos)
-                || (r.vendor.find(L"ZEBRA") != std::wstring::npos)
-                || (pi.vendor == L"Zebra")
+                   ouiZebra
                 || (pi.sysDescr.find(L"Zebra") != std::wstring::npos)
-                || (pi.sysDescr.find(L"ZTC")   != std::wstring::npos);
+                || (pi.sysDescr.find(L"ZEBRA") != std::wstring::npos)
+                || (pi.sysDescr.rfind(L"ZTC ", 0) == 0);
             // NOTE: we do NOT require sig.port9100 here. Zebra GK-class
             // printers have a tiny TCP stack that often drops 9100/515 under
             // the parallel port sweep's short connect timeout, so the scan
@@ -952,7 +1033,9 @@ ScanResult scanOneHost(uint32_t hostIp,
     // Runs synchronously on the per-host worker thread — same parallelism
     // as the rest of the scan. ~1.5 s budget per probe, less than that
     // when the host returns quickly.
-    if (r.isOnline && !opts.skipFingerprint) {
+    if (r.isOnline && !opts.skipFingerprint
+        && opts.mode != ScanMode::DiscoveryOnly
+        && !cancel.load(std::memory_order_relaxed)) {
         std::set<int> openPorts;
         for (const auto& p : r.ports) if (p.isOpen) openPorts.insert(p.port);
         bool hasWeb = openPorts.count(80) || openPorts.count(443)
@@ -992,6 +1075,7 @@ ScanResult scanOneHost(uint32_t hostIp,
     // authoritative /xmldata?item=All (PN + firmware). Only runs when 443/8443
     // weren't already handled above, so non-VPN iLOs don't double-probe.
     if (r.isOnline && !opts.skipFingerprint && r.deviceModel.empty()
+        && opts.mode != ScanMode::DiscoveryOnly
         && !cancel.load(std::memory_order_relaxed)) {
         bool has443 = false, has8443 = false;
         for (const auto& p : r.ports) {
@@ -1004,8 +1088,11 @@ ScanResult scanOneHost(uint32_t hostIp,
                 for (auto& c : s) if (c >= L'A' && c <= L'Z') c = c - L'A' + L'a';
                 return s;
             };
+            // OUI strings read "Hewlett Packard Enterprise" / "Hewlett
+            // Packard" -- none contains "hpe", so match the long form too.
             bool iloLike = lc(r.deviceType).find(L"ilo") != std::wstring::npos
-                        || lc(r.vendor).find(L"hpe") != std::wstring::npos;
+                        || lc(r.vendor).find(L"hpe") != std::wstring::npos
+                        || lc(r.vendor).find(L"hewlett packard enterprise") != std::wstring::npos;
             if (!iloLike) {
                 for (const auto& f : r.fingerprints) {
                     std::wstring b = lc(f.product + L" " + f.version + L" "
@@ -1018,6 +1105,7 @@ ScanResult scanOneHost(uint32_t hostIp,
                 }
             }
             if (iloLike
+                && !cancel.load(std::memory_order_relaxed)
                 && ServiceFingerprinter::tcpConnectable(r.ipAddress, 443, 2500)) {
                 std::wstring m = WebUiProbe::fetchIloModel(r.ipAddress, 443, 4000);
                 if (!m.empty()) r.deviceModel = m;
@@ -1048,6 +1136,18 @@ ScanResult scanOneHost(uint32_t hostIp,
     // probe. Output is a multi-line TAB-separated string on
     // r.securityFindings that the GUI / HTML report parses.
     SecurityAdvisor::analyze(r);
+
+    // Fold the worst finding into the Risk column. RiskAnalyzer only looks
+    // at the open-port profile, so a FortiGate with just 443 open showed
+    // Risk = Low next to three critical findings. Findings are serialised
+    // worst-first, so the first line carries the top severity.
+    if (r.isOnline && r.riskLevel != RiskLevel::High
+        && (r.securityFindings.rfind(L"critical", 0) == 0
+         || r.securityFindings.rfind(L"high", 0) == 0)) {
+        r.riskLevel = RiskLevel::High;
+        if (!r.riskHints.empty()) r.riskHints += L", ";
+        r.riskHints += L"Critical/high security finding";
+    }
 
     return r;
 }
@@ -1228,6 +1328,8 @@ void executeScanLoop(const std::vector<uint32_t>& addresses,
                      NetworkScanner::FinishedCallback onFinished)
 {
     Stopwatch sw;
+    // Wall-clock start for the report header (was stamped at the END).
+    const std::wstring startedStamp = nowLocalStamp();
     const size_t total = addresses.size();
 
     std::vector<ScanResult> results;
@@ -1291,10 +1393,22 @@ void executeScanLoop(const std::vector<uint32_t>& addresses,
             // non-queue path.
             if (queue && r.isOnline) queue->markSubnetHot(hostIp);
 
-            // Publish into the shared results vector.
-            {
+            // Stop landed while this host was mid-probe: its ARP / TCP
+            // fallback was skipped, so "offline" is not a verdict. Don't
+            // record it (it used to land in results + exports as Offline).
+            if (!r.isOnline && cancelFlag.load(std::memory_order_relaxed)) {
+                ++doneCount;
+                continue;
+            }
+
+            // Publish into the shared results vector. An allocation failure
+            // here must not escape the thread function (std::terminate).
+            try {
                 std::lock_guard<std::mutex> lk(resultsMu);
                 results.push_back(r);
+            } catch (...) {
+                cancelFlag.store(true);
+                return;
             }
 
             // Fire per-host callback. A throwing callback must NEVER take
@@ -1311,9 +1425,16 @@ void executeScanLoop(const std::vector<uint32_t>& addresses,
 
     std::vector<std::thread> workers;
     if (total > 0) {
-        workers.reserve(parallel);
-        for (size_t i = 0; i < parallel; ++i) {
-            workers.emplace_back(worker);
+        // Thread creation can fail under memory / handle pressure. Letting
+        // std::system_error unwind here destroyed joinable std::threads
+        // (std::terminate). Run with the workers we did get instead.
+        try {
+            workers.reserve(parallel);
+            for (size_t i = 0; i < parallel; ++i) {
+                workers.emplace_back(worker);
+            }
+        } catch (...) {
+            if (workers.empty()) cancelFlag.store(true);
         }
     }
     for (auto& t : workers) {
@@ -1342,7 +1463,7 @@ void executeScanLoop(const std::vector<uint32_t>& addresses,
     summary.timeoutUsed  = options.timeoutMs;
     summary.parallelUsed = options.parallel;
     summary.modeUsed     = options.mode;
-    summary.startedAt    = nowLocalStamp();
+    summary.startedAt    = startedStamp;
     summary.durationMs   = sw.elapsedMs();
 
     // Final order is by numeric IPv4 so reports and exports are stable.

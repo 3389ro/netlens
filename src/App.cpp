@@ -235,37 +235,6 @@ std::wstring PresetToPortsCsv(ScanPreset p, const std::wstring& customCsv) {
     return L"";
 }
 
-// Tiered phase 2 port spec: "1-65535 minus the FullCommon set". Phase 1 already
-// deep-checked every FullCommon port, so phase 2 only needs the long tail — that
-// makes it purely additive (it never re-scans, or momentarily re-reports as
-// fewer, the ports discovery already found). Returned as a compact range list
-// (e.g. "1-19,21,23-24,..."). Computed once and cached.
-std::wstring AllPortsExceptFullCommonCsv() {
-    static const std::wstring cached = [] {
-        std::vector<bool> skip(65537, false);
-        for (size_t i = 0; i < std::size(kFullCommonPorts); ++i) {
-            unsigned p = kFullCommonPorts[i];
-            if (p >= 1 && p <= 65535) skip[p] = true;
-        }
-        std::wstring out;
-        int runStart = -1;
-        for (int p = 1; p <= 65536; ++p) {            // p == 65536 flushes the last run
-            bool inc = (p <= 65535) && !skip[p];
-            if (inc) {
-                if (runStart < 0) runStart = p;
-            } else if (runStart >= 0) {
-                int runEnd = p - 1;
-                if (!out.empty()) out += L',';
-                out += std::to_wstring(runStart);
-                if (runEnd != runStart) { out += L'-'; out += std::to_wstring(runEnd); }
-                runStart = -1;
-            }
-        }
-        return out;
-    }();
-    return cached;
-}
-
 // Canonical port → service description. Used by the Port Lists dialog
 // only; the engine has its own internal service detection and is not
 // driven by this table.
@@ -582,7 +551,12 @@ public:
 
 private:
     void runLoop() {
-        bool scanEverStarted = false;
+        // A ScanSession is only created after nl_scanner_start() succeeded,
+        // and that sets running=true synchronously -- so the scan HAS
+        // started. (Starting from false missed scans that finished before
+        // the first 40 ms poll: no WM_NL_SCAN_FINISHED, 10 Hz snapshots
+        // forever, tiered phase 2 never kicked.)
+        bool scanEverStarted = true;
         bool postedFinished  = false;
 
         // Tight initial sleep so the very first snapshot lands within ~50 ms
@@ -1062,13 +1036,12 @@ int App::startScanInternal(const std::wstring& range, ScanPreset effPreset, HWND
 
     std::string  rangeU8     = WideToUtf8(range);
     std::wstring portsCsvW   = PresetToPortsCsv(effPreset, customPortsCsv_);
-    // Tiered phase 2 skips the FullCommon ports phase 1 already deep-checked:
-    // the sweep is the long tail only, so it's purely additive (no re-scan of
-    // discovery's ports). Phase-1 results are merged back in ApplySnapshot.
-    if (tieredPhase_ == 2
-        && (preset_ == ScanPreset::AllPortsFast || preset_ == ScanPreset::AllPortsDeep)) {
-        portsCsvW = AllPortsExceptFullCommonCsv();
-    }
+    // v1.5.15: tiered phase 2 scans the COMPLETE All-Ports list again (it
+    // used to skip the FullCommon ports phase 1 had checked). The engine's
+    // final results then hold every open port, fingerprint, finding and
+    // share, so CSV / HTML export and the details pane are complete after
+    // Done -- the skipped set cost only ~235 of 65,535 probes per host.
+    // Phase-1 data is still merged into the grid WHILE phase 2 runs.
     std::string  portsCsvU8  = WideToUtf8(portsCsvW);
 
     // Auto-disable DNS reverse lookups for big scans. getnameinfo has
@@ -1108,6 +1081,7 @@ int App::startScanInternal(const std::wstring& range, ScanPreset effPreset, HWND
     // match), so on a /24 with one printer it costs at most ~3 ×
     // timeoutMs for that single host.
     opts.skip_printer_snmp      = settings_.skipPrinterSnmp ? 1 : 0;
+    opts.smb_use_logon_credentials = settings_.smbUseLogon ? 1 : 0;
     // Walking the prtMarkerSupplies table costs an extra ~timeoutMs per
     // GETNEXT hop. Skip it for Quick scans (vendor + model still come
     // from sysDescr in the cheaper system-group GET).
@@ -1217,20 +1191,29 @@ int App::StartScan(const std::wstring& range, HWND uiHwnd) {
         tieredPhase_          = 0;
     }
     tieredPhase1Hosts_.clear();
+    userCancelled_ = false;   // drop any stale cancel flag
 
     // Fresh baseline — UI thread is the only writer to these fields.
-    hosts_.clear();
-    filteredIndex_.clear();
-    stats_ = ScanStats{};
-    selectedIndex_ = -1;
-    selectedIp_.clear();
-    userCancelled_ = false;   // drop any stale cancel flag
+    // v1.5.15: applied only once the start has succeeded. It used to run
+    // first, so a rejected range (typo, -3) wiped the previous results
+    // while the details pane kept its old host index -> a click on Ping /
+    // Open there read a destroyed HostRow.
+    auto resetBaseline = [this] {
+        hosts_.clear();
+        filteredIndex_.clear();
+        stats_ = ScanStats{};
+        selectedIndex_ = -1;
+        selectedIp_.clear();
+        portsCache_.clear();
+        portsCacheHostIdx_ = -1;
+    };
 
     // --mock — populate from MockData and post the same snapshot
     // messages the scanner thread would have posted. No engine call.
     // Selects the first host (MikroTik router) so the right-pane
     // is populated for the screenshot.
     if (mockMode_) {
+        resetBaseline();
         auto* snap = new (std::nothrow) EngineSnapshot{};
         if (!snap) return -1;
         snap->hosts                = mock::BuildHosts();
@@ -1277,7 +1260,13 @@ int App::StartScan(const std::wstring& range, HWND uiHwnd) {
     const ScanPreset effPreset = (tieredPhase_ == 1)
                                    ? ScanPreset::FullCommon
                                    : preset_;
-    return startScanInternal(range, effPreset, uiHwnd);
+    const int rc = startScanInternal(range, effPreset, uiHwnd);
+    if (rc == 0) {
+        resetBaseline();
+    } else {
+        tieredPhase_ = 0;          // nothing started -- keep the old results
+    }
+    return rc;
 }
 
 void App::CancelScan() {
@@ -1286,9 +1275,10 @@ void App::CancelScan() {
     // WM_NL_SCAN_FINISHED is already in the UI queue, OnScanFinished
     // will see this and skip the tiered phase-2 kick.
     userCancelled_ = true;
-    tieredPhase_ = 0;
-    tieredPhase1Hosts_.clear();
-    tieredPhase1Probes_ = 0;
+    // v1.5.15: the tiered state (and the phase-1 merge base) is NOT reset
+    // here any more -- OnScanFinished does it once the trailing snapshot has
+    // landed. Resetting early made the cancel snapshot drop every phase-1
+    // port and every host phase 2 hadn't re-found yet.
     // Do NOT join the scanner thread here. We need it to keep polling
     // the engine and post one more snapshot once the workers finish
     // unwinding (which can take 5–10 s for AllPortsFast because each
@@ -1392,6 +1382,10 @@ bool App::ApplySnapshot(EngineSnapshot&& snap) {
         && hosts_.size() >= prevCount) {
         keepPortsCache = true;
     }
+    // The engine updates a host IN PLACE (same index) after every port batch
+    // and again after fingerprinting, so while a scan runs the cache must be
+    // re-pulled -- it used to freeze at the first partial fetch.
+    if (stats_.isScanning) keepPortsCache = false;
     if (!keepPortsCache) {
         portsCache_.clear();
         portsCacheHostIdx_ = -1;
@@ -1731,6 +1725,10 @@ void App::RebuildFilter() {
         return 0;
     };
     auto cmp = [&](int a, int b) -> bool {
+        // Offline hosts sort last on RTT in BOTH directions (the online /
+        // offline split used to be flipped along with the direction).
+        if (sortCol_ == SortColumn::Rtt && hosts_[a].isOnline != hosts_[b].isOnline)
+            return hosts_[a].isOnline;
         int r = cmpKey(hosts_[a], hosts_[b]);
         if (r == 0) {
             // Stable tiebreak: ascending IP keeps the visual order predictable.

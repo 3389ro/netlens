@@ -44,10 +44,27 @@ std::string csvEscape(const std::wstring& w) {
                    || (!s.empty() && s[0] == '\r');
         if (danger) s.insert(s.begin(), '\'');
     }
+    // Excel in locales whose list separator is ';' (ro-RO, de-DE, fr-FR...)
+    // splits an unquoted cell at ';' -- so "x;=HYPERLINK(...)" in a banner
+    // became a live formula cell. Neutralise a trigger that follows any
+    // in-cell separator too, and quote cells containing ';' or tabs.
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c != ';' && c != '\t' && c != '\n' && c != '\r') continue;
+        size_t j = i + 1;
+        while (j < s.size() && s[j] == ' ') ++j;
+        if (j < s.size() && (s[j] == '=' || s[j] == '+' || s[j] == '-'
+                          || s[j] == '@' || s[j] == '|')) {
+            s.insert(s.begin() + static_cast<std::ptrdiff_t>(j), '\'');
+            i = j;
+        }
+    }
 
     bool mustQuote = false;
     for (char c : s) {
-        if (c == ',' || c == '"' || c == '\r' || c == '\n') { mustQuote = true; break; }
+        if (c == ',' || c == '"' || c == '\r' || c == '\n' || c == ';' || c == '\t') {
+            mustQuote = true; break;
+        }
     }
     if (!mustQuote) return s;
 
@@ -63,7 +80,16 @@ std::string csvEscape(const std::wstring& w) {
 }
 
 // HTML escape — covers the characters that could break our generated markup.
-std::string htmlEscape(const std::wstring& w) {
+// Bidi override / isolate controls (U+202A-202E, U+2066-2069) are dropped:
+// a device-supplied hostname or SNMP string could use them to display
+// reversed / disguised text in the report.
+std::string htmlEscape(const std::wstring& win) {
+    std::wstring w;
+    w.reserve(win.size());
+    for (wchar_t c : win) {
+        if ((c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) continue;
+        w += c;
+    }
     std::string s = toUtf8(w);
     std::string out;
     out.reserve(s.size());
@@ -559,7 +585,8 @@ std::string ReportExporter::buildCsv(const std::vector<ScanResult>& results) {
                                                : std::wstring()) << ','
            << (r.clockDrift.responded
                    ? std::to_string(r.clockDrift.roundTripMs) : std::string()) << ','
-           << csvEscape(r.deviceType)                      << ','
+           << csvEscape(r.enhancedDeviceType.empty() ? r.deviceType
+                                                     : r.enhancedDeviceType) << ','
            << csvEscape(r.deviceModel)
            << "\r\n";
     }
@@ -879,6 +906,10 @@ std::string ReportExporter::buildHtml(const std::vector<ScanResult>& results,
 
     std::ostringstream os;
     os << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"/>";
+    // Defence in depth: the report embeds device-supplied text. It needs no
+    // script, no remote fetch -- only its inline stylesheet.
+    os << "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
+          "style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\"/>";
     os << "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>";
     // v1.3.5 — defensive htmlEscape on kAppName even though it's currently a
     // compile-time constant ("NetLens"). If the brand name ever changes to
@@ -977,10 +1008,13 @@ std::string ReportExporter::buildHtml(const std::vector<ScanResult>& results,
            << (r.isOnline ? "badge-online" : "badge-offline") << "\">"
            << htmlEscape(r.statusText()) << "</span></td>";
         os << "<td>"                << htmlEscape(r.hostname)     << "</td>";
-        os << "<td>"                << htmlEscape(r.deviceType)   << "</td>";
+        // Same labels the grid shows (enhanced type, short vendor).
+        os << "<td>"                << htmlEscape(r.enhancedDeviceType.empty()
+                                                     ? r.deviceType : r.enhancedDeviceType) << "</td>";
         os << "<td>"                << htmlEscape(r.deviceModel)  << "</td>";
         os << "<td class=\"mac\">"  << htmlEscape(r.macAddress)   << "</td>";
-        os << "<td>"                << htmlEscape(r.vendor)       << "</td>";
+        os << "<td title=\"" << htmlEscape(r.vendor) << "\">"
+           << htmlEscape(r.vendorShort.empty() ? r.vendor : r.vendorShort) << "</td>";
         os << "<td>"                << htmlEscape(r.openPortsText())     << "</td>";
         os << "<td>"                << htmlEscape(r.serviceLabelsText()) << "</td>";
         os << "<td class=\"num\">";
